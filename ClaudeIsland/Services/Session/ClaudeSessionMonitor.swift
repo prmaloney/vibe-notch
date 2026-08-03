@@ -17,6 +17,18 @@ class ClaudeSessionMonitor: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
 
+    /// Hook events must reach SessionStore in the order the socket received
+    /// them. Spawning a fresh unstructured Task per event doesn't guarantee
+    /// that - two Tasks racing to enter the actor can apply a later hook
+    /// (e.g. a delayed PostToolUse) before an earlier one (e.g. Stop),
+    /// bouncing the phase backwards and causing effects like the finish
+    /// sound to fire twice for one logical turn. Feeding events through a
+    /// single ordered stream, drained by one consumer, fixes that.
+    /// nonisolated(unsafe): written once from the main actor in startMonitoring,
+    /// then only read (yield, which is thread-safe) from HookSocketServer's
+    /// @Sendable, non-actor-isolated callback.
+    private nonisolated(unsafe) var hookEventContinuation: AsyncStream<HookEvent>.Continuation?
+
     init() {
         SessionStore.shared.sessionsPublisher
             .receive(on: DispatchQueue.main)
@@ -36,11 +48,35 @@ class ClaudeSessionMonitor: ObservableObject {
             await SessionStore.shared.startPeriodicStatusCheck()
         }
 
+        // Seed sessions for Claude processes that are already running but
+        // idle (waiting for input) - they won't fire a hook event on their
+        // own, so without this they'd stay invisible until the user's next
+        // prompt.
+        Task.detached(priority: .utility) {
+            let discovered = SessionDiscovery.shared.discoverRunningSessions()
+            for session in discovered {
+                await SessionStore.shared.process(
+                    .processDiscovered(sessionId: session.sessionId, cwd: session.cwd, pid: session.pid)
+                )
+            }
+        }
+
+        // Deployed SSH hosts talk back over their own reverse tunnel, sharing
+        // the same fixed socket path HookSocketServer listens on below - no
+        // separate ingestion path needed for their hook events.
+        SSHHostManager.shared.startAllDeployedTunnels()
+
+        let (stream, continuation) = AsyncStream<HookEvent>.makeStream()
+        hookEventContinuation = continuation
+        Task {
+            for await event in stream {
+                await SessionStore.shared.process(.hookReceived(event))
+            }
+        }
+
         HookSocketServer.shared.start(
-            onEvent: { event in
-                Task {
-                    await SessionStore.shared.process(.hookReceived(event))
-                }
+            onEvent: { [weak self] event in
+                self?.hookEventContinuation?.yield(event)
 
                 if event.sessionPhase == .processing {
                     Task { @MainActor in
