@@ -71,12 +71,14 @@ struct SessionState: Equatable, Identifiable, Sendable {
         pid: Int? = nil,
         tty: String? = nil,
         isInTmux: Bool = false,
+        host: String? = nil,
+        remoteTmuxTarget: String? = nil,
         phase: SessionPhase = .idle,
         chatItems: [ChatHistoryItem] = [],
         toolTracker: ToolTracker = ToolTracker(),
         subagentState: SubagentState = SubagentState(),
         conversationInfo: ConversationInfo = ConversationInfo(
-            summary: nil, lastMessage: nil, lastMessageRole: nil,
+            customTitle: nil, summary: nil, lastMessage: nil, lastMessageRole: nil,
             lastToolName: nil, firstUserMessage: nil, lastUserMessageDate: nil
         ),
         needsClearReconciliation: Bool = false,
@@ -124,9 +126,9 @@ struct SessionState: Equatable, Identifiable, Sendable {
         return sessionId
     }
 
-    /// Display title: summary > first user message > project name
+    /// Display title: user /rename title > summary > first user message > project name
     var displayTitle: String {
-        conversationInfo.summary ?? conversationInfo.firstUserMessage ?? projectName
+        conversationInfo.customTitle ?? conversationInfo.summary ?? conversationInfo.firstUserMessage ?? projectName
     }
 
     /// Best hint for matching window title
@@ -157,6 +159,28 @@ struct SessionState: Equatable, Identifiable, Sendable {
     /// Last message role
     var lastMessageRole: String? {
         conversationInfo.lastMessageRole
+    }
+
+    /// Formatted model name for display (e.g. "Opus 4.8"), nil until the
+    /// first assistant message has been parsed.
+    var displayModel: String? {
+        conversationInfo.model.map(Self.formatModelName)
+    }
+
+    /// "claude-opus-4-8" -> "Opus 4.8"; falls back to the raw id for
+    /// anything that doesn't match the expected shape (new/unknown models).
+    private static func formatModelName(_ raw: String) -> String {
+        let pattern = #"^claude-([a-z]+)-(\d+)-(\d+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return raw }
+        let range = NSRange(raw.startIndex..., in: raw)
+        guard let match = regex.firstMatch(in: raw, range: range),
+              let familyRange = Range(match.range(at: 1), in: raw),
+              let majorRange = Range(match.range(at: 2), in: raw),
+              let minorRange = Range(match.range(at: 3), in: raw) else {
+            return raw
+        }
+        let family = raw[familyRange].capitalized
+        return "\(family) \(raw[majorRange]).\(raw[minorRange])"
     }
 
     /// Last tool name

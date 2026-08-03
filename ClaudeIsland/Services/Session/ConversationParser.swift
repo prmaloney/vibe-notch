@@ -33,6 +33,7 @@ struct UsageInfo: Equatable {
 }
 
 struct ConversationInfo: Equatable {
+    let customTitle: String?  // User-set title via /rename (custom-title record); wins over summary
     let summary: String?
     let lastMessage: String?
     let lastMessageRole: String?  // "user", "assistant", or "tool"
@@ -40,6 +41,7 @@ struct ConversationInfo: Equatable {
     let firstUserMessage: String?  // Fallback title when no summary
     let lastUserMessageDate: Date?  // Timestamp of last user message (for stable sorting)
     var usage: UsageInfo = UsageInfo()  // Token usage stats
+    var model: String? = nil  // Raw model id from the most recent assistant message, e.g. "claude-opus-4-8"
 }
 
 actor ConversationParser {
@@ -76,6 +78,7 @@ actor ConversationParser {
         var structuredResults: [String: ToolResultData] = [:]  // Structured results keyed by tool_use_id
         var lastClearOffset: UInt64 = 0  // Offset of last /clear command (0 = none or at start)
         var clearPending: Bool = false  // True if a /clear was just detected
+        var customTitlePending: Bool = false  // True if a custom-title line was just detected
     }
 
     /// Parsed tool result data
@@ -110,7 +113,7 @@ actor ConversationParser {
         guard fileManager.fileExists(atPath: sessionFile),
               let attrs = try? fileManager.attributesOfItem(atPath: sessionFile),
               let modDate = attrs[.modificationDate] as? Date else {
-            return ConversationInfo(summary: nil, lastMessage: nil, lastMessageRole: nil, lastToolName: nil, firstUserMessage: nil, lastUserMessageDate: nil)
+            return ConversationInfo(customTitle: nil, summary: nil, lastMessage: nil, lastMessageRole: nil, lastToolName: nil, firstUserMessage: nil, lastUserMessageDate: nil)
         }
 
         if let cached = cache[sessionFile], cached.modificationDate == modDate {
@@ -119,7 +122,7 @@ actor ConversationParser {
 
         guard let data = fileManager.contents(atPath: sessionFile),
               let content = String(data: data, encoding: .utf8) else {
-            return ConversationInfo(summary: nil, lastMessage: nil, lastMessageRole: nil, lastToolName: nil, firstUserMessage: nil, lastUserMessageDate: nil)
+            return ConversationInfo(customTitle: nil, summary: nil, lastMessage: nil, lastMessageRole: nil, lastToolName: nil, firstUserMessage: nil, lastUserMessageDate: nil)
         }
 
         let info = parseContent(content)
@@ -132,6 +135,7 @@ actor ConversationParser {
     private func parseContent(_ content: String) -> ConversationInfo {
         let lines = content.components(separatedBy: "\n").filter { !$0.isEmpty }
 
+        var customTitle: String?
         var summary: String?
         var lastMessage: String?
         var lastMessageRole: String?
@@ -179,6 +183,7 @@ actor ConversationParser {
             }
         }
 
+        var model: String?
         var foundLastUserMessage = false
         for line in lines.reversed() {
             guard let lineData = line.data(using: .utf8),
@@ -187,6 +192,12 @@ actor ConversationParser {
             }
 
             let type = json["type"] as? String
+
+            if model == nil, type == "assistant",
+               let message = json["message"] as? [String: Any],
+               let modelId = message["model"] as? String {
+                model = modelId
+            }
 
             if lastMessage == nil {
                 if type == "user" || type == "assistant" {
@@ -238,19 +249,34 @@ actor ConversationParser {
                 summary = summaryText
             }
 
-            if summary != nil && lastMessage != nil && foundLastUserMessage {
+            // Title record. Claude Code writes either an explicit user
+            // /rename ("custom-title"/customTitle) or its own auto-generated
+            // name ("ai-title"/aiTitle) - reversed scan hits the newest
+            // first regardless of which kind, so the first one we see here
+            // is simply whichever was set most recently.
+            if customTitle == nil, type == "custom-title" || type == "ai-title" {
+                let titleKey = type == "custom-title" ? "customTitle" : "aiTitle"
+                if let title = json[titleKey] as? String,
+                   !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    customTitle = title
+                }
+            }
+
+            if customTitle != nil && summary != nil && lastMessage != nil && foundLastUserMessage {
                 break
             }
         }
 
         return ConversationInfo(
+            customTitle: customTitle,
             summary: summary,
             lastMessage: Self.truncateMessage(lastMessage, maxLength: 80),
             lastMessageRole: lastMessageRole,
             lastToolName: lastToolName,
             firstUserMessage: firstUserMessage,
             lastUserMessageDate: lastUserMessageDate,
-            usage: usage
+            usage: usage,
+            model: model
         )
     }
 
@@ -334,6 +360,7 @@ actor ConversationParser {
         let toolResults: [String: ToolResult]
         let structuredResults: [String: ToolResultData]
         let clearDetected: Bool
+        let customTitleDetected: Bool
     }
 
     /// Parse only NEW messages since last call (efficient incremental updates)
@@ -347,7 +374,8 @@ actor ConversationParser {
                 completedToolIds: [],
                 toolResults: [:],
                 structuredResults: [:],
-                clearDetected: false
+                clearDetected: false,
+                customTitleDetected: false
             )
         }
 
@@ -357,6 +385,10 @@ actor ConversationParser {
         if clearDetected {
             state.clearPending = false
         }
+        let customTitleDetected = state.customTitlePending
+        if customTitleDetected {
+            state.customTitlePending = false
+        }
         incrementalState[sessionId] = state
 
         return IncrementalParseResult(
@@ -365,7 +397,8 @@ actor ConversationParser {
             completedToolIds: state.completedToolIds,
             toolResults: state.toolResults,
             structuredResults: state.structuredResults,
-            clearDetected: clearDetected
+            clearDetected: clearDetected,
+            customTitleDetected: customTitleDetected
         )
     }
 
@@ -403,6 +436,7 @@ actor ConversationParser {
         }
 
         state.clearPending = false
+        state.customTitlePending = false
         let isIncrementalRead = state.lastFileOffset > 0
         let lines = newContent.components(separatedBy: "\n")
         var newMessages: [ChatMessage] = []
@@ -420,6 +454,14 @@ actor ConversationParser {
                     state.clearPending = true
                     state.lastClearOffset = state.lastFileOffset
                     Self.logger.debug("/clear detected (new), will notify UI")
+                }
+                continue
+            }
+
+            if line.contains("\"type\":\"custom-title\"") || line.contains("\"type\":\"ai-title\"") {
+                if isIncrementalRead {
+                    state.customTitlePending = true
+                    Self.logger.debug("title record detected (new), will notify UI")
                 }
                 continue
             }
