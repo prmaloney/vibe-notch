@@ -6,11 +6,19 @@
 //
 
 import Combine
+import os.log
 import SwiftUI
+
+private let navLogger = Logger(subsystem: "com.claudeisland", category: "InstancesNav")
 
 struct ClaudeInstancesView: View {
     @ObservedObject var sessionMonitor: ClaudeSessionMonitor
     @ObservedObject var viewModel: NotchViewModel
+
+    /// Keyboard-selected row (stableId). Nil means nothing selected yet.
+    @State private var selectedId: String?
+    /// Local key monitor, active only while this list is on screen.
+    @State private var keyMonitor: Any?
 
     var body: some View {
         if sessionMonitor.instances.isEmpty {
@@ -66,36 +74,101 @@ struct ClaudeInstancesView: View {
     }
 
     private var instancesList: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            LazyVStack(spacing: 2) {
-                ForEach(sortedInstances) { session in
-                    InstanceRow(
-                        session: session,
-                        onFocus: { focusSession(session) },
-                        onChat: { openChat(session) },
-                        onArchive: { archiveSession(session) },
-                        onApprove: { approveSession(session) },
-                        onReject: { rejectSession(session) }
-                    )
-                    .id(session.stableId)
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(spacing: 2) {
+                    ForEach(sortedInstances) { session in
+                        InstanceRow(
+                            session: session,
+                            isSelected: selectedId == session.stableId,
+                            onFocus: { focusSession(session) },
+                            onChat: { openChat(session) },
+                            onArchive: { archiveSession(session) },
+                            onApprove: { approveSession(session) },
+                            onReject: { rejectSession(session) }
+                        )
+                        .id(session.stableId)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .onChange(of: selectedId) { _, newId in
+                guard let newId else { return }
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo(newId, anchor: .center)
                 }
             }
-            .padding(.vertical, 4)
         }
-        .scrollBounceBehavior(.basedOnSize)
+        .onAppear { startKeyMonitor() }
+        .onDisappear { stopKeyMonitor() }
+    }
+
+    // MARK: - Keyboard Navigation
+
+    private func startKeyMonitor() {
+        stopKeyMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+            handleKey(event) ? nil : event
+        }
+    }
+
+    private func stopKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+    }
+
+    /// Returns true if the key was handled (and should be swallowed).
+    private func handleKey(_ event: NSEvent) -> Bool {
+        // Only drive navigation while the instances list is the active content.
+        guard viewModel.status == .opened, viewModel.contentType == .instances else {
+            navLogger.notice("key \(event.keyCode) ignored: status/content not active")
+            return false
+        }
+
+        let list = sortedInstances
+        guard !list.isEmpty else { return false }
+
+        switch event.keyCode {
+        case 125: // Down arrow
+            moveSelection(by: 1, in: list)
+            return true
+        case 126: // Up arrow
+            moveSelection(by: -1, in: list)
+            return true
+        case 36, 76: // Return / keypad Enter
+            navLogger.notice("Enter: selectedId=\(selectedId ?? "nil", privacy: .public)")
+            if let id = selectedId, let session = list.first(where: { $0.stableId == id }) {
+                focusSession(session)
+                return true
+            }
+            return false
+        default:
+            return false
+        }
+    }
+
+    private func moveSelection(by delta: Int, in list: [SessionState]) {
+        let currentIndex = list.firstIndex { $0.stableId == selectedId }
+        let nextIndex: Int
+        if let currentIndex {
+            nextIndex = max(0, min(list.count - 1, currentIndex + delta))
+        } else {
+            // First press selects the top (down) or bottom (up) row.
+            nextIndex = delta > 0 ? 0 : list.count - 1
+        }
+        selectedId = list[nextIndex].stableId
     }
 
     // MARK: - Actions
 
     private func focusSession(_ session: SessionState) {
-        guard session.isInTmux else { return }
-
+        // Close the notch so focus visibly moves to the terminal.
+        viewModel.notchClose()
         Task {
-            if let pid = session.pid {
-                _ = await YabaiController.shared.focusWindow(forClaudePid: pid)
-            } else {
-                _ = await YabaiController.shared.focusWindow(forWorkingDirectory: session.cwd)
-            }
+            _ = await TerminalFocusController.shared.focus(session: session)
         }
     }
 
@@ -120,15 +193,19 @@ struct ClaudeInstancesView: View {
 
 struct InstanceRow: View {
     let session: SessionState
+    var isSelected: Bool = false
     let onFocus: () -> Void
     let onChat: () -> Void
     let onArchive: () -> Void
     let onApprove: () -> Void
     let onReject: () -> Void
 
+    @ObservedObject private var sshHostStore = SSHHostStore.shared
+
     @State private var isHovered = false
     @State private var spinnerPhase = 0
     @State private var isYabaiAvailable = false
+    @State private var pendingSingleClick: DispatchWorkItem?
 
     private let claudeOrange = Color(red: 0.85, green: 0.47, blue: 0.34)
     private let spinnerSymbols = ["·", "✢", "✳", "∗", "✻", "✽"]
@@ -143,6 +220,32 @@ struct InstanceRow: View {
     private var isInteractiveTool: Bool {
         guard let toolName = session.pendingToolName else { return false }
         return toolName == "AskUserQuestion"
+    }
+
+    /// Model / terminal-or-SSH-host / tmux badges, omitting anything unknown.
+    /// Each dimension gets its own color so badge type is recognizable at a glance.
+    private var metaBadges: [InstanceBadge] {
+        var badges: [InstanceBadge] = []
+
+        if let model = session.displayModel {
+            badges.append(InstanceBadge(text: model, color: TerminalColors.blue))
+        }
+
+        if let hostId = session.host {
+            let name = sshHostStore.hosts.first(where: { $0.hostId == hostId })?.name ?? hostId
+            badges.append(InstanceBadge(text: name, color: TerminalColors.magenta))
+        } else if let terminal = session.terminalAppName {
+            badges.append(InstanceBadge(text: terminal, color: .white.opacity(0.55)))
+        }
+
+        let tmuxName = session.host != nil
+            ? session.remoteTmuxTarget?.split(separator: ":").first.map(String.init)
+            : session.localTmuxSessionName
+        if let tmuxName {
+            badges.append(InstanceBadge(text: tmuxName, color: TerminalColors.green))
+        }
+
+        return badges
     }
 
     /// Status text based on session phase (fallback when no other content)
@@ -255,6 +358,14 @@ struct InstanceRow: View {
                         .foregroundColor(.white.opacity(0.4))
                         .lineLimit(1)
                 }
+
+                if !metaBadges.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(metaBadges) { badge in
+                            BadgePill(badge: badge)
+                        }
+                    }
+                }
             }
 
             Spacer(minLength: 0)
@@ -312,12 +423,28 @@ struct InstanceRow: View {
         .padding(.vertical, 10)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
+            // Cancel the pending single-click focus; open the conversation instead.
+            pendingSingleClick?.cancel()
+            pendingSingleClick = nil
             onChat()
+        }
+        .onTapGesture(count: 1) {
+            // Defer focus briefly so a following second click can cancel it.
+            let work = DispatchWorkItem {
+                pendingSingleClick = nil
+                onFocus()
+            }
+            pendingSingleClick = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: isWaitingForApproval)
         .background(
             RoundedRectangle(cornerRadius: 12)
-                .fill(isHovered ? Color.white.opacity(0.06) : Color.clear)
+                .fill(isSelected ? Color.white.opacity(0.12) : (isHovered ? Color.white.opacity(0.06) : Color.clear))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(isSelected ? TerminalColors.green.opacity(0.6) : Color.clear, lineWidth: 1)
         )
         .onHover { isHovered = $0 }
         .task {
@@ -353,6 +480,31 @@ struct InstanceRow: View {
         }
     }
 
+}
+
+// MARK: - Instance Badges
+
+struct InstanceBadge: Identifiable {
+    let text: String
+    let color: Color
+    var id: String { text }
+}
+
+struct BadgePill: View {
+    let badge: InstanceBadge
+
+    var body: some View {
+        Text(badge.text)
+            .font(.system(size: 9, weight: .medium, design: .monospaced))
+            .foregroundColor(badge.color)
+            .lineLimit(1)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(badge.color.opacity(0.15))
+            )
+    }
 }
 
 // MARK: - Inline Approval Buttons

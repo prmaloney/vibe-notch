@@ -51,9 +51,35 @@ actor TmuxController {
                 "select-pane", "-t", target.targetString
             ])
 
+            // select-window/select-pane only update the target session's own
+            // active window/pane; they don't move a client attached to a
+            // different session. Explicitly switch any attached clients over.
+            await switchAttachedClients(to: target.session, tmuxPath: tmuxPath)
+
             return true
         } catch {
             return false
+        }
+    }
+
+    /// Move any tmux client currently attached to a different session over
+    /// to `session`, so the pane switch above is actually visible.
+    private func switchAttachedClients(to session: String, tmuxPath: String) async {
+        guard let output = try? await ProcessExecutor.shared.run(tmuxPath, arguments: [
+            "list-clients", "-F", "#{client_tty} #{session_name}"
+        ]) else { return }
+
+        let lines = output.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        for line in lines {
+            let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
+            guard parts.count == 2, parts[1] != session else { continue }
+
+            _ = try? await ProcessExecutor.shared.run(tmuxPath, arguments: [
+                "switch-client", "-c", parts[0], "-t", session
+            ])
         }
     }
 }
