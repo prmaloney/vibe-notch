@@ -62,24 +62,42 @@ actor TmuxController {
         }
     }
 
-    /// Move any tmux client currently attached to a different session over
-    /// to `session`, so the pane switch above is actually visible.
-    private func switchAttachedClients(to session: String, tmuxPath: String) async {
+    /// Move any tmux client currently attached elsewhere over to `session`,
+    /// so it shows up wherever the user is already looking at tmux instead
+    /// of requiring a brand new window. Returns true if a client ends up
+    /// attached to `session` (whether it was already there or just moved).
+    @discardableResult
+    func switchAllAttachedClients(to session: String) async -> Bool {
+        guard let tmuxPath = await TmuxPathFinder.shared.getTmuxPath() else { return false }
+        return await switchAttachedClients(to: session, tmuxPath: tmuxPath)
+    }
+
+    @discardableResult
+    private func switchAttachedClients(to session: String, tmuxPath: String) async -> Bool {
         guard let output = try? await ProcessExecutor.shared.run(tmuxPath, arguments: [
             "list-clients", "-F", "#{client_tty} #{session_name}"
-        ]) else { return }
+        ]) else { return false }
 
         let lines = output.components(separatedBy: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
 
+        var switchedAny = false
         for line in lines {
             let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
-            guard parts.count == 2, parts[1] != session else { continue }
+            guard parts.count == 2 else { continue }
 
-            _ = try? await ProcessExecutor.shared.run(tmuxPath, arguments: [
+            if parts[1] == session {
+                switchedAny = true
+                continue
+            }
+
+            if (try? await ProcessExecutor.shared.run(tmuxPath, arguments: [
                 "switch-client", "-c", parts[0], "-t", session
-            ])
+            ])) != nil {
+                switchedAny = true
+            }
         }
+        return switchedAny
     }
 }

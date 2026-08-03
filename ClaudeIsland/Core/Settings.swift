@@ -31,6 +31,21 @@ enum NotificationSound: String, CaseIterable {
     }
 }
 
+/// Terminal app to launch when connecting to an SSH session with no local match.
+enum PreferredTerminal: String, CaseIterable {
+    case systemDefault = "System Default"
+    case ghostty = "Ghostty"
+
+    /// Bundle identifier to launch directly, or nil to fall back to whatever
+    /// app is registered as the default handler for `.command` files.
+    var bundleIdentifier: String? {
+        switch self {
+        case .systemDefault: return nil
+        case .ghostty: return "com.mitchellh.ghostty"
+        }
+    }
+}
+
 enum AppSettings {
     private static let defaults = UserDefaults.standard
 
@@ -39,6 +54,7 @@ enum AppSettings {
     private enum Keys {
         static let notificationSound = "notificationSound"
         static let claudeDirectoryName = "claudeDirectoryName"
+        static let preferredTerminal = "preferredTerminal"
     }
 
     // MARK: - Notification Sound
@@ -69,6 +85,23 @@ enum AppSettings {
         }
         set {
             defaults.set(newValue.trimmingCharacters(in: .whitespaces), forKey: Keys.claudeDirectoryName)
+        }
+    }
+
+    // MARK: - Preferred Terminal
+
+    /// Terminal app used when opening a new connection to an SSH session
+    /// that has no locally-running terminal matched to it.
+    static var preferredTerminal: PreferredTerminal {
+        get {
+            guard let rawValue = defaults.string(forKey: Keys.preferredTerminal),
+                  let terminal = PreferredTerminal(rawValue: rawValue) else {
+                return .systemDefault
+            }
+            return terminal
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.preferredTerminal)
         }
     }
 }
