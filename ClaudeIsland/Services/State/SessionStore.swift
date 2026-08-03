@@ -561,6 +561,15 @@ actor SessionStore {
         )
         session.conversationInfo = conversationInfo
 
+        // Reconcile against the transcript: if the Stop hook's socket send was
+        // dropped (app relaunch, stale socket, backpressure), phase can get
+        // stuck on .processing forever even though the transcript already
+        // ends with a finished assistant turn. Correct it here.
+        if session.phase == .processing, conversationInfo.lastMessageRole == "assistant",
+           let newPhase = session.phase.transition(to: .waitingForInput) {
+            session.phase = newPhase
+        }
+
         // Handle /clear reconciliation - remove items that no longer exist in parser state
         if session.needsClearReconciliation {
             // Build set of valid IDs from the payload messages
