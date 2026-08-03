@@ -492,6 +492,14 @@ struct NotchView: View {
                 }
             }
 
+            // Auto-open the notch so you can jump straight back into the finished
+            // session — same gate as pending permissions: only when the notch is
+            // closed and the terminal isn't already visible on the current space.
+            if viewModel.status == .closed &&
+               !TerminalVisibilityDetector.isTerminalVisibleOnCurrentSpace() {
+                viewModel.notchOpen(reason: .notification)
+            }
+
             // Schedule hiding the checkmark after 30 seconds
             DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [self] in
                 // Trigger a UI update to re-evaluate hasWaitingForInput
