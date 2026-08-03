@@ -14,6 +14,8 @@ private let navLogger = Logger(subsystem: "com.claudeisland", category: "Instanc
 struct ClaudeInstancesView: View {
     @ObservedObject var sessionMonitor: ClaudeSessionMonitor
     @ObservedObject var viewModel: NotchViewModel
+    /// stableId of the session that most recently finished and played the completion sound, if any.
+    var recentlyFinishedId: String? = nil
 
     /// Keyboard-selected row (stableId). Nil means nothing selected yet.
     @State private var selectedId: String?
@@ -81,6 +83,7 @@ struct ClaudeInstancesView: View {
                         InstanceRow(
                             session: session,
                             isSelected: selectedId == session.stableId,
+                            isRecentlyFinished: recentlyFinishedId == session.stableId,
                             onFocus: { focusSession(session) },
                             onChat: { openChat(session) },
                             onArchive: { archiveSession(session) },
@@ -194,6 +197,8 @@ struct ClaudeInstancesView: View {
 struct InstanceRow: View {
     let session: SessionState
     var isSelected: Bool = false
+    /// Whether this is the conversation that most recently finished and played the completion sound.
+    var isRecentlyFinished: Bool = false
     let onFocus: () -> Void
     let onChat: () -> Void
     let onArchive: () -> Void
@@ -256,7 +261,7 @@ struct InstanceRow: View {
         case .compacting:
             return "Compacting..."
         case .waitingForInput:
-            return "Ready"
+            return isRecentlyFinished ? "Just finished" : "Ready"
         case .waitingForApproval:
             return "Waiting for approval"
         case .idle:
@@ -438,9 +443,14 @@ struct InstanceRow: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: isWaitingForApproval)
+        .animation(.easeOut(duration: 0.25), value: isRecentlyFinished)
         .background(
             RoundedRectangle(cornerRadius: 12)
-                .fill(isSelected ? Color.white.opacity(0.12) : (isHovered ? Color.white.opacity(0.06) : Color.clear))
+                .fill(
+                    isSelected ? Color.white.opacity(0.12)
+                    : isRecentlyFinished ? TerminalColors.green.opacity(0.1)
+                    : (isHovered ? Color.white.opacity(0.06) : Color.clear)
+                )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12)
@@ -470,9 +480,16 @@ struct InstanceRow: View {
                     spinnerPhase = (spinnerPhase + 1) % spinnerSymbols.count
                 }
         case .waitingForInput:
-            Circle()
-                .fill(TerminalColors.green)
-                .frame(width: 6, height: 6)
+            if isRecentlyFinished {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundColor(TerminalColors.green)
+                    .transition(.scale.combined(with: .opacity))
+            } else {
+                Circle()
+                    .fill(TerminalColors.green)
+                    .frame(width: 6, height: 6)
+            }
         case .idle, .ended:
             Circle()
                 .fill(Color.white.opacity(0.2))

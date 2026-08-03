@@ -675,8 +675,15 @@ actor SessionStore {
         // Reconcile against the transcript: if the Stop hook's socket send was
         // dropped (app relaunch, stale socket, backpressure), phase can get
         // stuck on .processing forever even though the transcript already
-        // ends with a finished assistant turn. Correct it here.
+        // ends with a finished assistant turn. Correct it here - but only
+        // once the session has been quiet for a bit, since a text block
+        // that precedes a tool_use call also transiently ends with
+        // lastMessageRole == "assistant" before the tool_use line lands,
+        // and hook events (which bump lastActivity) keep firing throughout
+        // a real multi-step turn.
+        let staleProcessingThreshold: TimeInterval = 5
         if session.phase == .processing, conversationInfo.lastMessageRole == "assistant",
+           Date().timeIntervalSince(session.lastActivity) > staleProcessingThreshold,
            let newPhase = session.phase.transition(to: .waitingForInput) {
             session.phase = newPhase
         }

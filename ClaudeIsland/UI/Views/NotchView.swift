@@ -22,6 +22,7 @@ struct NotchView: View {
     @ObservedObject private var updateManager = UpdateManager.shared
     @State private var previousPendingIds: Set<String> = []
     @State private var previousWaitingForInputIds: Set<String> = []
+    @State private var knownSessionIds: Set<String> = []  // every stableId ever observed, so discovery-seeded sessions aren't mistaken for a fresh completion
     @State private var waitingForInputTimestamps: [String: Date] = [:]  // sessionId -> when it entered waitingForInput
     @State private var isVisible: Bool = false
     @State private var isHovering: Bool = false
@@ -53,6 +54,18 @@ struct NotchView: View {
             }
             return false
         }
+    }
+
+    /// The session that most recently finished (entered waitingForInput), so the
+    /// expanded instances list can call out the conversation whose completion sound
+    /// just played. Shares the same 30-second window as the closed-notch checkmark.
+    private var mostRecentlyFinishedId: String? {
+        let now = Date()
+        let displayDuration: TimeInterval = 30
+        return waitingForInputTimestamps
+            .filter { now.timeIntervalSince($0.value) < displayDuration }
+            .max(by: { $0.value < $1.value })?
+            .key
     }
 
     // MARK: - Sizing
@@ -366,7 +379,8 @@ struct NotchView: View {
             case .instances:
                 ClaudeInstancesView(
                     sessionMonitor: sessionMonitor,
-                    viewModel: viewModel
+                    viewModel: viewModel,
+                    recentlyFinishedId: mostRecentlyFinishedId
                 )
             case .menu:
                 NotchMenuView(viewModel: viewModel)
@@ -451,7 +465,16 @@ struct NotchView: View {
         // Get sessions that are now waiting for input
         let waitingForInputSessions = instances.filter { $0.phase == .waitingForInput }
         let currentIds = Set(waitingForInputSessions.map { $0.stableId })
-        let newWaitingIds = currentIds.subtracting(previousWaitingForInputIds)
+
+        // Sessions seeded by startup/SSH discovery can appear already in
+        // .waitingForInput the first time we ever see them (they finished
+        // their last turn before this app instance existed). Only count a
+        // session as "newly waiting" if we've observed it before in some
+        // other phase - not the first time it shows up at all - so
+        // relaunching the app doesn't replay a completion sound for old work.
+        let previouslyKnownIds = knownSessionIds
+        knownSessionIds.formUnion(instances.map { $0.stableId })
+        let newWaitingIds = currentIds.subtracting(previousWaitingForInputIds).intersection(previouslyKnownIds)
 
         // Track timestamps for newly waiting sessions
         let now = Date()
