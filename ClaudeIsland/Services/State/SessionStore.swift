@@ -75,6 +75,12 @@ actor SessionStore {
         case .interruptDetected(let sessionId):
             await processInterrupt(sessionId: sessionId)
 
+        case .processDiscovered(let sessionId, let cwd, let pid):
+            await processDiscoveredSession(sessionId: sessionId, cwd: cwd, pid: pid)
+
+        case .remoteSessionsDiscovered(let hostId, let discovered):
+            processRemoteSessionsDiscovered(hostId: hostId, sessions: discovered)
+
         case .clearDetected(let sessionId):
             await processClearDetected(sessionId: sessionId)
 
@@ -132,12 +138,42 @@ actor SessionStore {
         }
 
         session.pid = event.pid
-        if let pid = event.pid {
+        session.host = event.hostId
+        if event.hostId == nil, let pid = event.pid {
+            // Local pid - safe to walk this Mac's process tree. A remote
+            // pid means nothing to a local `ps`, so skip entirely.
             let tree = ProcessTreeBuilder.shared.buildTree()
             session.isInTmux = ProcessTreeBuilder.shared.isInTmux(pid: pid, tree: tree)
+
+            if let terminalPid = ProcessTreeBuilder.shared.findTerminalPid(forProcess: pid, tree: tree) {
+                session.terminalAppName = tree[terminalPid]?.command
+            }
+
+            // Only worth an extra `tmux` shell-out when we know it's in tmux.
+            if session.isInTmux, let target = await TmuxController.shared.findTmuxTarget(forClaudePid: pid) {
+                session.localTmuxSessionName = target.session
+            }
         }
         if let tty = event.tty {
             session.tty = tty.replacingOccurrences(of: "/dev/", with: "")
+        }
+        if let tmuxTarget = event.tmuxTarget {
+            session.remoteTmuxTarget = tmuxTarget
+        }
+        if event.hostId != nil, event.customTitle != nil || event.lastMessage != nil || event.model != nil {
+            // The remote script already tail-parsed this - no local file to read.
+            let existing = session.conversationInfo
+            session.conversationInfo = ConversationInfo(
+                customTitle: event.customTitle ?? existing.customTitle,
+                summary: existing.summary,
+                lastMessage: event.lastMessage ?? existing.lastMessage,
+                lastMessageRole: event.lastMessage != nil ? event.lastMessageRole : existing.lastMessageRole,
+                lastToolName: existing.lastToolName,
+                firstUserMessage: existing.firstUserMessage,
+                lastUserMessageDate: existing.lastUserMessageDate,
+                usage: existing.usage,
+                model: event.model ?? existing.model
+            )
         }
         session.lastActivity = Date()
 
@@ -170,8 +206,82 @@ actor SessionStore {
         sessions[sessionId] = session
         publishState()
 
-        if event.shouldSyncFile {
-            scheduleFileSync(sessionId: sessionId, cwd: event.cwd)
+        // Remote sessions' transcripts live on the remote filesystem - the
+        // remote script already tail-parsed what we need above. A local
+        // file sync would just fail (or worse, misfire against an unrelated
+        // local directory with a matching encoded name).
+        if event.shouldSyncFile, event.hostId == nil {
+            scheduleFileSync(sessionId: sessionId, cwd: session.cwd)
+        }
+    }
+
+    /// Seed a session found by startup process discovery. Only applies if no
+    /// hook event has already created this session (hooks are authoritative
+    /// once they start firing).
+    private func processDiscoveredSession(sessionId: String, cwd: String, pid: Int) async {
+        guard sessions[sessionId] == nil else { return }
+
+        let conversationInfo = await ConversationParser.shared.parse(sessionId: sessionId, cwd: cwd)
+
+        var session = SessionState(
+            sessionId: sessionId,
+            cwd: cwd,
+            pid: pid,
+            isInTmux: ProcessTreeBuilder.shared.isInTmux(pid: pid, tree: ProcessTreeBuilder.shared.buildTree()),
+            phase: .idle,
+            conversationInfo: conversationInfo
+        )
+
+        switch conversationInfo.lastMessageRole {
+        case "assistant":
+            session.phase = .waitingForInput
+        case "user", "tool":
+            session.phase = .processing
+        default:
+            session.phase = .idle
+        }
+
+        sessions[sessionId] = session
+
+        await loadHistoryFromFile(sessionId: sessionId, cwd: cwd)
+    }
+
+    /// Seed sessions found by an SSH host's --discover scan. Unlike local
+    /// discovery, there's no local file to read - everything needed
+    /// (title/lastMessage/tmux target) was already tail-parsed remotely.
+    private func processRemoteSessionsDiscovered(hostId: String, sessions discovered: [DiscoveredRemoteSession]) {
+        for remote in discovered {
+            guard sessions[remote.sessionId] == nil else { continue }
+
+            var session = SessionState(
+                sessionId: remote.sessionId,
+                cwd: remote.cwd,
+                pid: remote.pid,
+                host: hostId,
+                remoteTmuxTarget: remote.tmuxTarget,
+                phase: .idle,
+                conversationInfo: ConversationInfo(
+                    customTitle: remote.customTitle,
+                    summary: nil,
+                    lastMessage: remote.lastMessage,
+                    lastMessageRole: remote.lastMessageRole,
+                    lastToolName: nil,
+                    firstUserMessage: nil,
+                    lastUserMessageDate: nil,
+                    model: remote.model
+                )
+            )
+
+            switch remote.lastMessageRole {
+            case "assistant":
+                session.phase = .waitingForInput
+            case "user", "tool":
+                session.phase = .processing
+            default:
+                session.phase = .idle
+            }
+
+            sessions[remote.sessionId] = session
         }
     }
 
@@ -183,6 +293,7 @@ actor SessionStore {
             pid: event.pid,
             tty: event.tty?.replacingOccurrences(of: "/dev/", with: ""),
             isInTmux: false,  // Will be updated
+            host: event.hostId,
             phase: .idle
         )
     }
@@ -942,20 +1053,47 @@ actor SessionStore {
     // MARK: - History Loading
 
     private func loadHistoryFromFile(sessionId: String, cwd: String) async {
-        // Parse file asynchronously
+        let hostId = sessions[sessionId]?.host
+
+        // Remote sessions have no local file to read - fetch the transcript
+        // over SSH to a local temp file first, then reuse the exact same
+        // local parsing path as everything else.
+        var remoteFilePath: String?
+        if let hostId {
+            remoteFilePath = await fetchRemoteTranscript(sessionId: sessionId, cwd: cwd, hostId: hostId)
+            guard remoteFilePath != nil else {
+                Self.logger.warning("Failed to fetch remote transcript for session \(sessionId.prefix(8), privacy: .public)")
+                return
+            }
+        }
+        defer {
+            if let remoteFilePath {
+                try? FileManager.default.removeItem(atPath: remoteFilePath)
+            }
+        }
+
         let messages = await ConversationParser.shared.parseFullConversation(
             sessionId: sessionId,
-            cwd: cwd
+            cwd: cwd,
+            explicitFilePath: remoteFilePath
         )
         let completedTools = await ConversationParser.shared.completedToolIds(for: sessionId)
         let toolResults = await ConversationParser.shared.toolResults(for: sessionId)
         let structuredResults = await ConversationParser.shared.structuredResults(for: sessionId)
 
-        // Also parse conversationInfo (summary, lastMessage, etc.)
-        let conversationInfo = await ConversationParser.shared.parse(
-            sessionId: sessionId,
-            cwd: cwd
-        )
+        // Remote conversationInfo (title/lastMessage/phase) already comes from
+        // the hook payload, not a local file - re-deriving it here would just
+        // overwrite good data with an empty result. Keep what's already on
+        // the session for remote; only local sessions re-parse it fresh.
+        let conversationInfo: ConversationInfo
+        if hostId != nil {
+            conversationInfo = sessions[sessionId]?.conversationInfo ?? ConversationInfo(
+                customTitle: nil, summary: nil, lastMessage: nil, lastMessageRole: nil,
+                lastToolName: nil, firstUserMessage: nil, lastUserMessageDate: nil
+            )
+        } else {
+            conversationInfo = await ConversationParser.shared.parse(sessionId: sessionId, cwd: cwd)
+        }
 
         // Process loaded history
         await process(.historyLoaded(
@@ -966,6 +1104,33 @@ actor SessionStore {
             structuredResults: structuredResults,
             conversationInfo: conversationInfo
         ))
+    }
+
+    /// Fetch a remote session's transcript over SSH to a local temp file,
+    /// returning its path. Reuses a session-stable filename so repeat opens
+    /// of the same chat behave like real incremental parsing (the fetched
+    /// content is always a prefix-preserving superset of the last fetch,
+    /// since the remote JSONL is append-only).
+    private func fetchRemoteTranscript(sessionId: String, cwd: String, hostId: String) async -> String? {
+        let hosts = await SSHHostStore.shared.hosts
+        guard let host = hosts.first(where: { $0.hostId == hostId }) else { return nil }
+
+        let projectDir = cwd.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ".", with: "-")
+        let remotePath = "~/.claude/projects/\(projectDir)/\(sessionId).jsonl"
+
+        let result = await ProcessExecutor.shared.runWithResult(
+            "/usr/bin/ssh", arguments: [host.target, "cat", remotePath]
+        )
+        guard case .success(let processResult) = result, !processResult.output.isEmpty else {
+            return nil
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("claude-island-remote-\(sessionId).jsonl")
+        guard (try? processResult.output.write(to: tempURL, atomically: true, encoding: .utf8)) != nil else {
+            return nil
+        }
+        return tempURL.path
     }
 
     private func processHistoryLoaded(
@@ -1030,7 +1195,7 @@ actor SessionStore {
                 await self?.process(.clearDetected(sessionId: sessionId))
             }
 
-            guard !result.newMessages.isEmpty || result.clearDetected else {
+            guard !result.newMessages.isEmpty || result.clearDetected || result.customTitleDetected else {
                 return
             }
 
@@ -1089,7 +1254,12 @@ actor SessionStore {
                 continue
             }
 
-            if let pid = session.pid {
+            // A remote session's pid is a number on that host, not this Mac -
+            // `kill(pid, 0)` here would check an unrelated local process (or
+            // just fail) and wrongly end every remote session on the first
+            // tick. Liveness for remote sessions comes from the tunnel/hook
+            // stream instead, not this local check.
+            if session.host == nil, let pid = session.pid {
                 let isRunning = isProcessRunning(pid: pid)
                 if !isRunning {
                     Self.logger.info("Process \(pid) no longer running, ending session \(sessionId.prefix(8))")
@@ -1103,7 +1273,7 @@ actor SessionStore {
             let needsSync: Bool
             switch session.phase {
             case .processing, .waitingForApproval:
-                needsSync = true
+                needsSync = session.host == nil
             default:
                 needsSync = false
             }

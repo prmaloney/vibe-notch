@@ -338,8 +338,12 @@ actor ConversationParser {
     // MARK: - Full Conversation Parsing
 
     /// Parse full conversation history for chat view (returns ALL messages - use sparingly)
-    func parseFullConversation(sessionId: String, cwd: String) -> [ChatMessage] {
-        let sessionFile = Self.sessionFilePath(sessionId: sessionId, cwd: cwd)
+    /// `explicitFilePath` lets a caller bypass the local sessionId+cwd path
+    /// derivation entirely - used for remote sessions, where the real
+    /// transcript lives on another host and has already been fetched to a
+    /// local temp file (see SessionStore.loadHistoryFromFile).
+    func parseFullConversation(sessionId: String, cwd: String, explicitFilePath: String? = nil) -> [ChatMessage] {
+        let sessionFile = explicitFilePath ?? Self.sessionFilePath(sessionId: sessionId, cwd: cwd)
 
         guard FileManager.default.fileExists(atPath: sessionFile) else {
             return []

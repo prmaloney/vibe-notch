@@ -23,6 +23,25 @@ struct SessionState: Equatable, Identifiable, Sendable {
     var tty: String?
     var isInTmux: Bool
 
+    /// hostId of the SSH host this session is running on, nil for local
+    /// sessions. When set, pid/tty are only meaningful on that remote host -
+    /// nothing here should feed a local `ps`/`lsof`/file-read call.
+    var host: String?
+
+    /// "session:window.pane" on the remote host, if in tmux. Only populated
+    /// for remote sessions (local sessions resolve their tmux target live
+    /// via TmuxTargetFinder instead of caching it).
+    var remoteTmuxTarget: String?
+
+    /// Terminal app hosting this session (e.g. "Terminal", "iTerm2"), cached
+    /// on hook events for local sessions only - display purposes (badges),
+    /// not authoritative for focus (TerminalFocusController re-resolves live).
+    var terminalAppName: String? = nil
+
+    /// tmux session name for a LOCAL session (mirrors remoteTmuxTarget's
+    /// role for remote ones) - cached on hook events, display purposes only.
+    var localTmuxSessionName: String? = nil
+
     // MARK: - State Machine
 
     /// Current phase in the session lifecycle
@@ -91,6 +110,8 @@ struct SessionState: Equatable, Identifiable, Sendable {
         self.pid = pid
         self.tty = tty
         self.isInTmux = isInTmux
+        self.host = host
+        self.remoteTmuxTarget = remoteTmuxTarget
         self.phase = phase
         self.chatItems = chatItems
         self.toolTracker = toolTracker

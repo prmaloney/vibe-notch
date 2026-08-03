@@ -67,6 +67,15 @@ enum SessionEvent: Sendable {
 
     // MARK: - Session Lifecycle
 
+    /// A running Claude process was found at app startup with no matching
+    /// hook-driven session yet (e.g. it's idle, waiting for user input, so
+    /// it hasn't fired a hook event since the app launched).
+    case processDiscovered(sessionId: String, cwd: String, pid: Int)
+
+    /// Sessions found by an SSH host's --discover scan when a host is
+    /// deployed (or the app restarts with an already-deployed host).
+    case remoteSessionsDiscovered(hostId: String, sessions: [DiscoveredRemoteSession])
+
     /// Session has ended
     case sessionEnded(sessionId: String)
 
@@ -75,6 +84,19 @@ enum SessionEvent: Sendable {
 
     /// History load completed
     case historyLoaded(sessionId: String, messages: [ChatMessage], completedTools: Set<String>, toolResults: [String: ConversationParser.ToolResult], structuredResults: [String: ToolResultData], conversationInfo: ConversationInfo)
+}
+
+/// A session found by a remote host's `--discover` scan, already tail-parsed
+/// by the remote script - no local file to read for any of this.
+struct DiscoveredRemoteSession: Sendable {
+    let sessionId: String
+    let cwd: String
+    let pid: Int
+    let tmuxTarget: String?
+    let customTitle: String?
+    let lastMessage: String?
+    let lastMessageRole: String?
+    let model: String?
 }
 
 /// Payload for file update events
@@ -191,6 +213,10 @@ extension SessionEvent: CustomStringConvertible {
             return "fileUpdated(session: \(payload.sessionId.prefix(8)), messages: \(payload.messages.count))"
         case .interruptDetected(let sessionId):
             return "interruptDetected(session: \(sessionId.prefix(8)))"
+        case .processDiscovered(let sessionId, _, let pid):
+            return "processDiscovered(session: \(sessionId.prefix(8)), pid: \(pid))"
+        case .remoteSessionsDiscovered(let hostId, let sessions):
+            return "remoteSessionsDiscovered(host: \(hostId), sessions: \(sessions.count))"
         case .clearDetected(let sessionId):
             return "clearDetected(session: \(sessionId.prefix(8)))"
         case .sessionEnded(let sessionId):

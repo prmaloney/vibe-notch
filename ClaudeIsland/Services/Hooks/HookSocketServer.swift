@@ -26,6 +26,20 @@ struct HookEvent: Codable, Sendable {
     let notificationType: String?
     let message: String?
 
+    /// Set only by the remote hook script (claude-island-remote-hook.py) -
+    /// nil for every local (this-Mac) event. Tags which configured SSH host
+    /// this event came from, since a remote pid/tty is meaningless locally.
+    let hostId: String?
+    /// Tail-parsed transcript enrichment the remote script computes itself,
+    /// since the Mac can't read this host's filesystem for routine updates.
+    let customTitle: String?
+    let lastMessage: String?
+    let lastMessageRole: String?
+    /// "session:window.pane" on the remote host, if the process is in tmux.
+    let tmuxTarget: String?
+    /// Raw model id, e.g. "claude-opus-4-8" - remote script only.
+    let model: String?
+
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
         case cwd, event, status, pid, tty, tool
@@ -33,10 +47,21 @@ struct HookEvent: Codable, Sendable {
         case toolUseId = "tool_use_id"
         case notificationType = "notification_type"
         case message
+        case hostId = "host_id"
+        case customTitle = "custom_title"
+        case lastMessage = "last_message"
+        case lastMessageRole = "last_message_role"
+        case tmuxTarget = "tmux_target"
+        case model
     }
 
     /// Create a copy with updated toolUseId
-    init(sessionId: String, cwd: String, event: String, status: String, pid: Int?, tty: String?, tool: String?, toolInput: [String: AnyCodable]?, toolUseId: String?, notificationType: String?, message: String?) {
+    init(
+        sessionId: String, cwd: String, event: String, status: String, pid: Int?, tty: String?,
+        tool: String?, toolInput: [String: AnyCodable]?, toolUseId: String?, notificationType: String?,
+        message: String?, hostId: String? = nil, customTitle: String? = nil, lastMessage: String? = nil,
+        lastMessageRole: String? = nil, tmuxTarget: String? = nil, model: String? = nil
+    ) {
         self.sessionId = sessionId
         self.cwd = cwd
         self.event = event
@@ -48,6 +73,12 @@ struct HookEvent: Codable, Sendable {
         self.toolUseId = toolUseId
         self.notificationType = notificationType
         self.message = message
+        self.hostId = hostId
+        self.customTitle = customTitle
+        self.lastMessage = lastMessage
+        self.lastMessageRole = lastMessageRole
+        self.tmuxTarget = tmuxTarget
+        self.model = model
     }
 
     var sessionPhase: SessionPhase {
@@ -447,7 +478,13 @@ class HookSocketServer {
                 toolInput: event.toolInput,
                 toolUseId: toolUseId,  // Use resolved toolUseId
                 notificationType: event.notificationType,
-                message: event.message
+                message: event.message,
+                hostId: event.hostId,
+                customTitle: event.customTitle,
+                lastMessage: event.lastMessage,
+                lastMessageRole: event.lastMessageRole,
+                tmuxTarget: event.tmuxTarget,
+                model: event.model
             )
 
             let pending = PendingPermission(
