@@ -1,5 +1,6 @@
 import AppKit
 import IOKit
+import KeyboardShortcuts
 import Mixpanel
 import Sparkle
 import SwiftUI
@@ -77,6 +78,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.handleScreenChange()
         }
 
+        setupGlobalShortcuts()
+
         if updater.canCheckForUpdates {
             updater.checkForUpdates()
         }
@@ -89,6 +92,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleScreenChange() {
         _ = windowManager?.setupNotchWindow()
+    }
+
+    private func setupGlobalShortcuts() {
+        KeyboardShortcuts.onKeyDown(for: .toggleNotch) { [weak self] in
+            guard let viewModel = self?.windowController?.viewModel else { return }
+            Task { @MainActor in
+                viewModel.toggle()
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

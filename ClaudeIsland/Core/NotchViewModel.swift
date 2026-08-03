@@ -72,12 +72,12 @@ class NotchViewModel: ObservableObject {
                 height: 580
             )
         case .menu:
-            // Base height covers all static rows (Back, 3 picker rows, 3 toggles,
-            // Accessibility, Update, GitHub, Quit + 4 dividers + padding).
-            // Picker expansion deltas added on top when expanded.
+            // Base height covers all static rows (Back, 3 picker rows, the
+            // shortcut recorder, 3 toggles, Accessibility, Update, GitHub, Quit
+            // + 5 dividers + padding). Picker expansion deltas added on top.
             return CGSize(
                 width: min(screenRect.width * 0.4, 480),
-                height: 540
+                height: 600
                     + screenSelector.expandedPickerHeight
                     + soundSelector.expandedPickerHeight
                     + claudeDirSelector.expandedPickerHeight
@@ -278,6 +278,17 @@ class NotchViewModel: ObservableObject {
 
     func toggleMenu() {
         contentType = contentType == .menu ? .instances : .menu
+    }
+
+    /// Toggle the notch open/closed. Used by the global keyboard shortcut so
+    /// the panel can be summoned and focused from anywhere.
+    func toggle() {
+        switch status {
+        case .opened:
+            notchClose()
+        case .closed, .popping:
+            notchOpen(reason: .click)
+        }
     }
 
     func showChat(for session: SessionState) {

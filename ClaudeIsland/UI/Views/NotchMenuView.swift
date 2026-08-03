@@ -47,6 +47,17 @@ struct NotchMenuView: View {
                     .background(Color.white.opacity(0.08))
                     .padding(.vertical, 4)
 
+                // Keyboard shortcuts
+                ShortcutRecorderRow(
+                    icon: "keyboard",
+                    label: "Toggle Notch",
+                    name: .toggleNotch
+                )
+
+                Divider()
+                    .background(Color.white.opacity(0.08))
+                    .padding(.vertical, 4)
+
                 // System settings
                 MenuToggleRow(
                     icon: "power",

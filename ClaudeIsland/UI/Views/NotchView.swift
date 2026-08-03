@@ -26,6 +26,7 @@ struct NotchView: View {
     @State private var isVisible: Bool = false
     @State private var isHovering: Bool = false
     @State private var isBouncing: Bool = false
+    @State private var escKeyMonitor: Any?
 
     @Namespace private var activityNamespace
 
@@ -193,6 +194,17 @@ struct NotchView: View {
             // On non-notched devices, keep visible so users have a target to interact with
             if !viewModel.hasPhysicalNotch {
                 isVisible = true
+            }
+            escKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+                guard event.keyCode == 53, viewModel.status == .opened else { return event }
+                viewModel.notchClose()
+                return nil
+            }
+        }
+        .onDisappear {
+            if let escKeyMonitor {
+                NSEvent.removeMonitor(escKeyMonitor)
+                self.escKeyMonitor = nil
             }
         }
         .onChange(of: viewModel.status) { oldStatus, newStatus in
