@@ -165,12 +165,30 @@ class SSHHostManager: ObservableObject {
     }
 
     private func launchTunnelProcess(for host: SSHHost) {
+        Task {
+            // A prior tunnel that dropped uncleanly (network change, sleep,
+            // SSH client killed) can leave a stale remote socket file behind.
+            // sshd refuses to bind a new -R forward over it and exits
+            // immediately (ExitOnForwardFailure=yes), so without this the
+            // reconnect loop above retries forever and never succeeds.
+            // StreamLocalBindUnlink is a server-side sshd_config setting
+            // (not something the client can request for -R forwards), so
+            // clearing the file ourselves first is the only reliable fix.
+            _ = await ProcessExecutor.shared.runWithResult(
+                "/usr/bin/ssh", arguments: [host.target, "rm -f /tmp/claude-island.sock"]
+            )
+            await MainActor.run {
+                self.launchTunnelProcessNow(for: host)
+            }
+        }
+    }
+
+    private func launchTunnelProcessNow(for host: SSHHost) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         process.arguments = [
             "-N",
             "-R", "/tmp/claude-island.sock:/tmp/claude-island.sock",
-            "-o", "StreamLocalBindUnlink=yes",
             "-o", "ExitOnForwardFailure=yes",
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=3",
