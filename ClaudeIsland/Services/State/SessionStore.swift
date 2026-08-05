@@ -81,6 +81,9 @@ actor SessionStore {
         case .remoteSessionsDiscovered(let hostId, let discovered):
             processRemoteSessionsDiscovered(hostId: hostId, sessions: discovered)
 
+        case .remoteLivenessChecked(let hostId, let livePids):
+            processRemoteLivenessChecked(hostId: hostId, livePids: livePids)
+
         case .clearDetected(let sessionId):
             await processClearDetected(sessionId: sessionId)
 
@@ -282,6 +285,19 @@ actor SessionStore {
             }
 
             sessions[remote.sessionId] = session
+        }
+    }
+
+    /// End any tracked session on `hostId` whose remote pid is no longer
+    /// among the live `claude` processes the host just reported. Covers a
+    /// remote process killed outright (`kill -9`, dropped VM, etc.) - no
+    /// graceful Stop hook fires in that case, so nothing else would notice.
+    private func processRemoteLivenessChecked(hostId: String, livePids: Set<Int>) {
+        for (sessionId, session) in Array(sessions) where session.host == hostId {
+            guard let pid = session.pid, !livePids.contains(pid) else { continue }
+            Self.logger.info("Remote pid \(pid) on \(hostId, privacy: .public) no longer running, ending session \(sessionId.prefix(8))")
+            sessions.removeValue(forKey: sessionId)
+            cancelPendingSync(sessionId: sessionId)
         }
     }
 

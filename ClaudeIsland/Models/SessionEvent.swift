@@ -76,6 +76,13 @@ enum SessionEvent: Sendable {
     /// deployed (or the app restarts with an already-deployed host).
     case remoteSessionsDiscovered(hostId: String, sessions: [DiscoveredRemoteSession])
 
+    /// Result of a periodic --discover liveness sweep for a remote host:
+    /// the set of `claude` pids still running there right now. Any tracked
+    /// session for this host whose pid isn't in the set has died (e.g. the
+    /// remote process was killed) without a graceful Stop hook firing, so it
+    /// wouldn't otherwise be detected.
+    case remoteLivenessChecked(hostId: String, livePids: Set<Int>)
+
     /// Session has ended
     case sessionEnded(sessionId: String)
 
@@ -217,6 +224,8 @@ extension SessionEvent: CustomStringConvertible {
             return "processDiscovered(session: \(sessionId.prefix(8)), pid: \(pid))"
         case .remoteSessionsDiscovered(let hostId, let sessions):
             return "remoteSessionsDiscovered(host: \(hostId), sessions: \(sessions.count))"
+        case .remoteLivenessChecked(let hostId, let livePids):
+            return "remoteLivenessChecked(host: \(hostId), livePids: \(livePids.count))"
         case .clearDetected(let sessionId):
             return "clearDetected(session: \(sessionId.prefix(8)))"
         case .sessionEnded(let sessionId):

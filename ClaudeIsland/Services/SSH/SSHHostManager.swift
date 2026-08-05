@@ -29,6 +29,13 @@ class SSHHostManager: ObservableObject {
     private var tunnelProcesses: [UUID: Process] = [:]
     private var tunnelBackoff: [UUID: TimeInterval] = [:]
     private var stoppedIntentionally: Set<UUID> = []
+    private var livenessCheckTask: Task<Void, Never>?
+
+    /// The hook stream only reports a remote session ending gracefully
+    /// (Stop/SubagentStop). A `kill -9` on the remote box sends nothing, so
+    /// without a periodic --discover sweep a dead remote session stays
+    /// "processing" forever - which also hides its trash icon in the UI.
+    private let livenessCheckIntervalSeconds: UInt64 = 20
 
     private init() {}
 
@@ -87,6 +94,7 @@ class SSHHostManager: ObservableObject {
 
         SSHHostStore.shared.markDeployed(id: host.id, at: Date())
         deployStates[host.id] = .success
+        startLivenessChecks()
     }
 
     private func writeTemplatedScript(hostId: String) -> URL? {
@@ -138,6 +146,13 @@ class SSHHostManager: ObservableObject {
             )
         }
 
+        // The raw scan is every `claude` process currently alive on the
+        // host, independent of whether we already track a session for it -
+        // reuse it to end any tracked session whose pid has since died
+        // (e.g. `kill -9`, dropped VM) without a graceful Stop hook.
+        let livePids = Set(raw.compactMap { $0["pid"] as? Int })
+        await SessionStore.shared.process(.remoteLivenessChecked(hostId: host.hostId, livePids: livePids))
+
         guard !sessions.isEmpty else { return }
         await SessionStore.shared.process(.remoteSessionsDiscovered(hostId: host.hostId, sessions: sessions))
     }
@@ -149,6 +164,24 @@ class SSHHostManager: ObservableObject {
         for host in SSHHostStore.shared.hosts where host.deployedAt != nil {
             startTunnel(for: host)
             Task { await runDiscover(for: host) }
+        }
+        startLivenessChecks()
+    }
+
+    /// Periodically re-run --discover on every deployed host so a remote
+    /// session whose process died without a graceful hook (killed, host
+    /// rebooted, etc.) still gets ended here.
+    private func startLivenessChecks() {
+        guard livenessCheckTask == nil else { return }
+        let intervalSeconds = livenessCheckIntervalSeconds
+        livenessCheckTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalSeconds * 1_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                for host in SSHHostStore.shared.hosts where host.deployedAt != nil {
+                    await self.runDiscover(for: host)
+                }
+            }
         }
     }
 
