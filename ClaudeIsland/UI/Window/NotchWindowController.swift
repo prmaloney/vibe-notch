@@ -55,6 +55,11 @@ class NotchWindowController: NSWindowController {
 
         super.init(window: notchWindow)
 
+        viewModel.requestBecomeKey = { [weak notchWindow] in
+            NSApp.activate(ignoringOtherApps: false)
+            notchWindow?.makeKey()
+        }
+
         // Create the SwiftUI view with pass-through hosting
         let hostingController = NotchViewController(viewModel: viewModel)
         notchWindow.contentViewController = hostingController

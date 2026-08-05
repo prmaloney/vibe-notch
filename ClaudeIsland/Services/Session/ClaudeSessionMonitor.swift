@@ -157,6 +157,21 @@ class ClaudeSessionMonitor: ObservableObject {
         }
     }
 
+    /// Rename a local tmux session by sending Claude Code's own `/rename` slash command.
+    func renameSession(sessionId: String, newTitle: String) {
+        Task {
+            guard let session = await SessionStore.shared.session(for: sessionId),
+                  session.isInTmux, let pid = session.pid else {
+                return
+            }
+            guard let target = await TmuxController.shared.findTmuxTarget(forClaudePid: pid) else {
+                return
+            }
+            await SessionStore.shared.process(.titleRenamedOptimistically(sessionId: sessionId, title: newTitle))
+            _ = await TmuxController.shared.sendMessage("/rename \(newTitle)", to: target)
+        }
+    }
+
     /// Archive (remove) a session from the instances list
     func archiveSession(sessionId: String) {
         Task {

@@ -175,7 +175,9 @@ struct ClaudeInstancesView: View {
                             onChat: { openChat(session) },
                             onArchive: { archiveSession(session) },
                             onApprove: { approveSession(session) },
-                            onReject: { rejectSession(session) }
+                            onReject: { rejectSession(session) },
+                            onRename: { newTitle in renameSession(session, newTitle: newTitle) },
+                            onRequestBecomeKey: { viewModel.requestBecomeKey?() }
                         )
                         .id(session.stableId)
                     }
@@ -297,6 +299,10 @@ struct ClaudeInstancesView: View {
     private func archiveSession(_ session: SessionState) {
         sessionMonitor.archiveSession(sessionId: session.sessionId)
     }
+
+    private func renameSession(_ session: SessionState, newTitle: String) {
+        sessionMonitor.renameSession(sessionId: session.sessionId, newTitle: newTitle)
+    }
 }
 
 // MARK: - Instance Row
@@ -311,6 +317,8 @@ struct InstanceRow: View {
     let onArchive: () -> Void
     let onApprove: () -> Void
     let onReject: () -> Void
+    let onRename: (String) -> Void
+    let onRequestBecomeKey: () -> Void
 
     @ObservedObject private var sshHostStore = SSHHostStore.shared
 
@@ -318,6 +326,9 @@ struct InstanceRow: View {
     @State private var spinnerPhase = 0
     @State private var isYabaiAvailable = false
     @State private var pendingSingleClick: DispatchWorkItem?
+    @State private var isRenaming = false
+    @State private var renameText = ""
+    @FocusState private var isRenameFieldFocused: Bool
 
     private let claudeOrange = Color(red: 0.85, green: 0.47, blue: 0.34)
     private let spinnerSymbols = ["·", "✢", "✳", "∗", "✻", "✽"]
@@ -332,6 +343,12 @@ struct InstanceRow: View {
     private var isInteractiveTool: Bool {
         guard let toolName = session.pendingToolName else { return false }
         return toolName == "AskUserQuestion"
+    }
+
+    /// Whether the rename button/flow is available - local tmux sessions only,
+    /// since there's no SSH send-keys path for remote sessions yet.
+    private var canRename: Bool {
+        session.isInTmux && session.host == nil
     }
 
     /// Model / terminal-or-SSH-host / tmux badges, omitting anything unknown.
@@ -387,13 +404,22 @@ struct InstanceRow: View {
             // Text content
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(session.displayTitle)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
+                    if isRenaming {
+                        TextField("Title", text: $renameText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .foregroundColor(.white)
+                            .focused($isRenameFieldFocused)
+                            .onSubmit { confirmRename() }
+                    } else {
+                        Text(session.displayTitle)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                    }
 
                     // Token usage indicator
-                    if session.usage.totalTokens > 0 {
+                    if !isRenaming, session.usage.totalTokens > 0 {
                         Text(session.usage.formattedTotal)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundColor(.white.opacity(0.3))
@@ -482,8 +508,14 @@ struct InstanceRow: View {
 
             Spacer(minLength: 0)
 
-            // Action icons or approval buttons
-            if isWaitingForApproval && isInteractiveTool {
+            // Action icons, approval buttons, or rename controls
+            if isRenaming {
+                RenameControls(
+                    onConfirm: { confirmRename() },
+                    onCancel: { cancelRename() }
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            } else if isWaitingForApproval && isInteractiveTool {
                 // Interactive tools like AskUserQuestion - show chat + terminal buttons
                 HStack(spacing: 8) {
                     IconButton(icon: "bubble.left") {
@@ -535,12 +567,19 @@ struct InstanceRow: View {
         .padding(.vertical, 10)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
-            // Cancel the pending single-click focus; open the conversation instead.
+            guard !isRenaming else { return }
+            // Cancel the pending single-click focus; start renaming instead
+            // (chat is still reachable via its own icon button).
             pendingSingleClick?.cancel()
             pendingSingleClick = nil
-            onChat()
+            if canRename {
+                startRename()
+            } else {
+                onChat()
+            }
         }
         .onTapGesture(count: 1) {
+            guard !isRenaming else { return }
             // Defer focus briefly so a following second click can cancel it.
             let work = DispatchWorkItem {
                 pendingSingleClick = nil
@@ -550,6 +589,7 @@ struct InstanceRow: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: isWaitingForApproval)
+        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: isRenaming)
         .animation(.easeOut(duration: 0.25), value: isRecentlyFinished)
         .background(
             RoundedRectangle(cornerRadius: 12)
@@ -567,6 +607,32 @@ struct InstanceRow: View {
         .task {
             isYabaiAvailable = await WindowFinder.shared.isYabaiAvailable()
         }
+    }
+
+    // MARK: - Rename
+
+    private func startRename() {
+        renameText = session.displayTitle
+        isRenaming = true
+        // The notch may have opened via a background notification, in which
+        // case the panel never became key and this text field wouldn't
+        // actually receive keystrokes - force it now that we need real input.
+        onRequestBecomeKey()
+        isRenameFieldFocused = true
+    }
+
+    private func confirmRename() {
+        let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, trimmed != session.displayTitle {
+            onRename(trimmed)
+        }
+        isRenaming = false
+        renameText = ""
+    }
+
+    private func cancelRename() {
+        isRenaming = false
+        renameText = ""
     }
 
     @ViewBuilder
@@ -691,6 +757,26 @@ struct InlineApprovalButtons: View {
             }
             withAnimation(.spring(response: 0.3, dampingFraction: 0.7).delay(0.1)) {
                 showAllowButton = true
+            }
+        }
+    }
+}
+
+// MARK: - Rename Controls
+
+/// Confirm/cancel buttons shown while a row's inline rename field is active.
+/// The pair doubles as the yes/no confirmation before `/rename` is sent.
+struct RenameControls: View {
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            IconButton(icon: "xmark") {
+                onCancel()
+            }
+            IconButton(icon: "checkmark") {
+                onConfirm()
             }
         }
     }

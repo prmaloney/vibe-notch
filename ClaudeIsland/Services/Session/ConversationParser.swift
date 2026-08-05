@@ -42,6 +42,23 @@ struct ConversationInfo: Equatable {
     let lastUserMessageDate: Date?  // Timestamp of last user message (for stable sorting)
     var usage: UsageInfo = UsageInfo()  // Token usage stats
     var model: String? = nil  // Raw model id from the most recent assistant message, e.g. "claude-opus-4-8"
+
+    /// Copy with a different customTitle - used both for optimistic rename
+    /// updates and for preserving a known title across a parse that hasn't
+    /// picked up the underlying custom-title record yet.
+    func withCustomTitle(_ title: String?) -> ConversationInfo {
+        ConversationInfo(
+            customTitle: title,
+            summary: summary,
+            lastMessage: lastMessage,
+            lastMessageRole: lastMessageRole,
+            lastToolName: lastToolName,
+            firstUserMessage: firstUserMessage,
+            lastUserMessageDate: lastUserMessageDate,
+            usage: usage,
+            model: model
+        )
+    }
 }
 
 actor ConversationParser {

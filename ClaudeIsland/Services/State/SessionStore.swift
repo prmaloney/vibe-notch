@@ -72,6 +72,9 @@ actor SessionStore {
         case .fileUpdated(let payload):
             await processFileUpdate(payload)
 
+        case .titleRenamedOptimistically(let sessionId, let title):
+            processTitleRenamedOptimistically(sessionId: sessionId, title: title)
+
         case .interruptDetected(let sessionId):
             await processInterrupt(sessionId: sessionId)
 
@@ -678,14 +681,27 @@ actor SessionStore {
 
     // MARK: - File Update Processing
 
+    private func processTitleRenamedOptimistically(sessionId: String, title: String) {
+        guard var session = sessions[sessionId] else { return }
+        session.conversationInfo = session.conversationInfo.withCustomTitle(title)
+        sessions[sessionId] = session
+    }
+
     private func processFileUpdate(_ payload: FileUpdatePayload) async {
         guard var session = sessions[payload.sessionId] else { return }
 
         // Update conversationInfo from JSONL (summary, lastMessage, etc.)
-        let conversationInfo = await ConversationParser.shared.parse(
+        var conversationInfo = await ConversationParser.shared.parse(
             sessionId: payload.sessionId,
             cwd: session.cwd
         )
+        // A rename's custom-title record can lag behind other file updates
+        // (e.g. an optimistic rename, or a hook-driven sync that lands
+        // before the CLI has flushed the record to disk) - preserve the
+        // last known title rather than flashing back to no-title.
+        if conversationInfo.customTitle == nil {
+            conversationInfo = conversationInfo.withCustomTitle(session.conversationInfo.customTitle)
+        }
         session.conversationInfo = conversationInfo
 
         // Reconcile against the transcript: if the Stop hook's socket send was

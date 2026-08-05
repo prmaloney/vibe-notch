@@ -46,6 +46,12 @@ class NotchViewModel: ObservableObject {
     @Published var contentType: NotchContentType = .instances
     @Published var isHovering: Bool = false
 
+    /// Set by `NotchWindowController` to let views force the panel to become
+    /// key on demand - needed for text input (e.g. inline rename) when the
+    /// notch was opened via `.notification`, which deliberately skips
+    /// `makeKey()` so it doesn't steal focus just for showing a status.
+    var requestBecomeKey: (() -> Void)?
+
     // MARK: - Dependencies
 
     private let screenSelector = ScreenSelector.shared

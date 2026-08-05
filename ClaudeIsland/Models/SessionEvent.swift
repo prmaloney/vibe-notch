@@ -32,6 +32,11 @@ enum SessionEvent: Sendable {
     /// JSONL file was updated with new content
     case fileUpdated(FileUpdatePayload)
 
+    /// User renamed a session from the UI, before the CLI's `/rename` has
+    /// written the custom-title record to disk - shows the new title
+    /// immediately rather than waiting on the next file sync.
+    case titleRenamedOptimistically(sessionId: String, title: String)
+
     // MARK: - Tool Completion Events (from JSONL parsing)
 
     /// A tool was detected as completed via JSONL result
@@ -218,6 +223,8 @@ extension SessionEvent: CustomStringConvertible {
             return "permissionSocketFailed(session: \(sessionId.prefix(8)), tool: \(toolUseId.prefix(12)))"
         case .fileUpdated(let payload):
             return "fileUpdated(session: \(payload.sessionId.prefix(8)), messages: \(payload.messages.count))"
+        case .titleRenamedOptimistically(let sessionId, let title):
+            return "titleRenamedOptimistically(session: \(sessionId.prefix(8)), title: \(title))"
         case .interruptDetected(let sessionId):
             return "interruptDetected(session: \(sessionId.prefix(8)))"
         case .processDiscovered(let sessionId, _, let pid):
