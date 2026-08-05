@@ -124,11 +124,26 @@ actor TerminalFocusController {
 
     // MARK: - App activation
 
-    @MainActor
-    private func activateApp(pid: Int) -> Bool {
-        guard let app = NSRunningApplication(processIdentifier: pid_t(pid)) else {
+    /// `NSRunningApplication.activate()` only requests activation - it
+    /// returns before the window server actually hands over key/active
+    /// status, so a single fire-and-forget call can lose a race against our
+    /// own (nonactivating) panel reclaiming focus. Verify and retry briefly.
+    private func activateApp(pid: Int) async -> Bool {
+        guard let app = await MainActor.run(body: { NSRunningApplication(processIdentifier: pid_t(pid)) }) else {
             return false
         }
-        return app.activate(options: [.activateAllWindows])
+
+        for attempt in 0..<3 {
+            let requested = await MainActor.run { app.activate(options: [.activateAllWindows]) }
+            if !requested { return false }
+
+            try? await Task.sleep(for: .milliseconds(80))
+            if await MainActor.run(body: { app.isActive }) {
+                return true
+            }
+            logger.notice("activation attempt \(attempt) didn't stick, retrying")
+        }
+
+        return await MainActor.run(body: { app.isActive })
     }
 }

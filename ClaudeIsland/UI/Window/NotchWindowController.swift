@@ -84,6 +84,14 @@ class NotchWindowController: NSWindowController {
                 case .closed, .popping:
                     // Ignore mouse events when closed so clicks pass through
                     notchWindow?.ignoresMouseEvents = true
+                    // Give up key status explicitly - this panel can otherwise
+                    // stay the (invisible) key window indefinitely, since
+                    // nothing else here ever resigns it, which leaves
+                    // keystrokes routed to us instead of whatever the user
+                    // just switched to (e.g. a terminal focused from a row).
+                    if notchWindow?.isKeyWindow == true {
+                        notchWindow?.resignKey()
+                    }
                 }
             }
             .store(in: &cancellables)
