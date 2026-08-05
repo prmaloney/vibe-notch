@@ -120,6 +120,17 @@ struct NotchView: View {
         closedNotchSize.width + expansionWidth
     }
 
+    /// Height budget left for `contentView` once the header row and bottom
+    /// padding are subtracted from the opened notch height. Without an
+    /// explicit bound here, `ScrollView`s inside `contentView` (e.g. the
+    /// instances list) size themselves to fit all their content and never
+    /// think they need to scroll — they just get visually clipped by the
+    /// outer `clipShape`/`frame(maxHeight:)` below, which makes
+    /// `ScrollViewProxy.scrollTo` a no-op once content overflows.
+    private var contentAreaHeight: CGFloat {
+        max(0, notchSize.height - max(24, closedNotchSize.height) - 12)
+    }
+
     // MARK: - Corner Radii
 
     private var topCornerRadius: CGFloat {
@@ -253,7 +264,8 @@ struct NotchView: View {
             // Main content only when opened
             if viewModel.status == .opened {
                 contentView
-                    .frame(width: notchSize.width - 24) // Fixed width to prevent reflow
+                    .frame(width: notchSize.width - 24, height: contentAreaHeight) // Fixed size to prevent reflow and bound inner ScrollViews
+                    .clipped()
                     .transition(
                         .asymmetric(
                             insertion: .scale(scale: 0.8, anchor: .top)

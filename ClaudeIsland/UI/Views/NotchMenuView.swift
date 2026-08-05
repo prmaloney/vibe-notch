@@ -100,6 +100,7 @@ struct NotchMenuView: View {
                 // Remote monitoring
                 SSHHostsSection()
                 TerminalAppPickerRow()
+                SearchShortcutRow()
 
                 Divider()
                     .background(Color.white.opacity(0.08))

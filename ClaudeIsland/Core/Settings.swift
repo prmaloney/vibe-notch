@@ -55,6 +55,7 @@ enum AppSettings {
         static let notificationSound = "notificationSound"
         static let claudeDirectoryName = "claudeDirectoryName"
         static let preferredTerminal = "preferredTerminal"
+        static let searchTriggerKey = "searchTriggerKey"
     }
 
     // MARK: - Notification Sound
@@ -102,6 +103,21 @@ enum AppSettings {
         }
         set {
             defaults.set(newValue.rawValue, forKey: Keys.preferredTerminal)
+        }
+    }
+
+    // MARK: - Search Trigger Key
+
+    /// Key that opens the search field over the instances list. Local to
+    /// this app's key monitor only (never a global hotkey), so a bare
+    /// character is safe to use without hijacking it system-wide.
+    static var searchTriggerKey: Character {
+        get {
+            let value = defaults.string(forKey: Keys.searchTriggerKey) ?? ""
+            return value.first ?? "/"
+        }
+        set {
+            defaults.set(String(newValue), forKey: Keys.searchTriggerKey)
         }
     }
 }

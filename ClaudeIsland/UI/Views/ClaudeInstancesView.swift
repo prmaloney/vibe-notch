@@ -22,6 +22,15 @@ struct ClaudeInstancesView: View {
     /// Local key monitor, active only while this list is on screen.
     @State private var keyMonitor: Any?
 
+    /// Whether the search field is showing, toggled by AppSettings.searchTriggerKey.
+    @State private var isSearchActive = false
+    @State private var searchText = ""
+    @FocusState private var isSearchFieldFocused: Bool
+    /// Cached filter result, recomputed only when the query or session list
+    /// changes - not on every render (e.g. arrow-key selection changes),
+    /// since the filter itself scans each session's recent messages.
+    @State private var cachedSearchResults: [SessionState] = []
+
     var body: some View {
         if sessionMonitor.instances.isEmpty {
             emptyState
@@ -43,6 +52,16 @@ struct ClaudeInstancesView: View {
                 .foregroundColor(.white.opacity(0.25))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var noMatchesState: some View {
+        VStack(spacing: 8) {
+            Text("No matches")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(.white.opacity(0.4))
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 24)
     }
 
     // MARK: - Instances List
@@ -75,11 +94,79 @@ struct ClaudeInstancesView: View {
         }
     }
 
+    /// Sessions matching the active search query, by title or a recent message.
+    /// Falls back to the full sorted list when search isn't active/empty.
+    /// Backed by `cachedSearchResults` - see that property's comment.
+    private var searchResults: [SessionState] {
+        isSearchActive && !searchText.isEmpty ? cachedSearchResults : sortedInstances
+    }
+
+    private func recomputeSearchResults() {
+        guard isSearchActive, !searchText.isEmpty else { return }
+        let query = searchText.lowercased()
+        cachedSearchResults = sortedInstances.filter { session in
+            session.displayTitle.lowercased().contains(query)
+                || session.chatItems.suffix(50).contains { searchableText($0).lowercased().contains(query) }
+        }
+    }
+
+    /// Plain-text content of a chat item, for search matching.
+    private func searchableText(_ item: ChatHistoryItem) -> String {
+        switch item.type {
+        case .user(let text), .assistant(let text), .thinking(let text):
+            return text
+        case .toolCall(let tool):
+            return tool.inputPreview + " " + (tool.result ?? "")
+        case .image, .interrupted:
+            return ""
+        }
+    }
+
     private var instancesList: some View {
+        VStack(spacing: 0) {
+            if isSearchActive {
+                searchField
+            }
+            if isSearchActive, searchResults.isEmpty {
+                noMatchesState
+            } else {
+                resultsScrollView
+            }
+        }
+        .onAppear { startKeyMonitor() }
+        .onDisappear { stopKeyMonitor() }
+        .onChange(of: searchText) { _, _ in recomputeSearchResults() }
+        .onChange(of: sessionMonitor.instances) { _, _ in recomputeSearchResults() }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11))
+                .foregroundColor(.white.opacity(0.4))
+
+            TextField("Search sessions", text: $searchText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundColor(.white)
+                .focused($isSearchFieldFocused)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.white.opacity(0.06))
+        )
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
+    }
+
+    private var resultsScrollView: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 2) {
-                    ForEach(sortedInstances) { session in
+                    ForEach(searchResults) { session in
                         InstanceRow(
                             session: session,
                             isSelected: selectedId == session.stableId,
@@ -99,12 +186,10 @@ struct ClaudeInstancesView: View {
             .onChange(of: selectedId) { _, newId in
                 guard let newId else { return }
                 withAnimation(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo(newId, anchor: .center)
+                    proxy.scrollTo(newId, anchor: nil)
                 }
             }
         }
-        .onAppear { startKeyMonitor() }
-        .onDisappear { stopKeyMonitor() }
     }
 
     // MARK: - Keyboard Navigation
@@ -131,7 +216,29 @@ struct ClaudeInstancesView: View {
             return false
         }
 
-        let list = sortedInstances
+        // Search field takes over: only Escape/arrows/Return are intercepted
+        // here, everything else must pass through untouched so the focused
+        // TextField receives normal typing.
+        if isSearchActive {
+            switch event.keyCode {
+            case 53: // Escape - close search, not the whole notch
+                searchText = ""
+                isSearchActive = false
+                isSearchFieldFocused = false
+                return true
+            case 125, 126, 36, 76:
+                break // fall through to shared nav handling below
+            default:
+                return false
+            }
+        } else if event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty,
+                  event.charactersIgnoringModifiers == String(AppSettings.searchTriggerKey) {
+            isSearchActive = true
+            isSearchFieldFocused = true
+            return true
+        }
+
+        let list = searchResults
         guard !list.isEmpty else { return false }
 
         switch event.keyCode {
