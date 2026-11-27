@@ -51,7 +51,13 @@ struct ChatView: View {
         session.phase.approvalToolName
     }
 
-    
+    /// Whether there's a live, answerable AskUserQuestion - either gated
+    /// behind a real permission request, or (in auto-approval configurations)
+    /// already running and showing its own picker with no permission asked.
+    private var isAnsweringQuestion: Bool {
+        session.interactiveQuestionContext != nil
+    }
+
     var body: some View {
         ZStack {
             VStack(spacing: 0) {
@@ -68,21 +74,20 @@ struct ChatView: View {
                 }
 
                 // Approval bar, interactive prompt, or Input bar
-                if let tool = approvalTool {
-                    if tool == "AskUserQuestion" {
-                        // Interactive tools - show prompt to answer in terminal
-                        interactivePromptBar
-                            .transition(.asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .bottom)),
-                                removal: .opacity
-                            ))
-                    } else {
-                        approvalBar(tool: tool)
-                            .transition(.asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .bottom)),
-                                removal: .opacity
-                            ))
-                    }
+                if isAnsweringQuestion {
+                    // AskUserQuestion pending - gated behind a real permission,
+                    // or (in auto mode) already running its own picker
+                    interactivePromptBar
+                        .transition(.asymmetric(
+                            insertion: .opacity.combined(with: .move(edge: .bottom)),
+                            removal: .opacity
+                        ))
+                } else if let tool = approvalTool {
+                    approvalBar(tool: tool)
+                        .transition(.asymmetric(
+                            insertion: .opacity.combined(with: .move(edge: .bottom)),
+                            removal: .opacity
+                        ))
                 } else {
                     inputBar
                         .transition(.opacity)
@@ -90,6 +95,7 @@ struct ChatView: View {
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: isWaitingForApproval)
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: isAnsweringQuestion)
         .animation(nil, value: viewModel.status)
         .task {
             // Skip if already loaded (prevents redundant work on view recreation)
@@ -419,10 +425,21 @@ struct ChatView: View {
 
     // MARK: - Interactive Prompt Bar
 
+    /// Whether in-row question answering can send keystrokes to this session -
+    /// local tmux sessions only, since there's no SSH send-keys path yet.
+    private var canAnswerInline: Bool {
+        session.isInTmux && session.host == nil
+    }
+
     /// Bar for interactive tools like AskUserQuestion that need terminal input
     private var interactivePromptBar: some View {
         ChatInteractivePromptBar(
             isInTmux: session.isInTmux,
+            questions: canAnswerInline ? (session.pendingQuestions ?? []) : [],
+            onSelect: { questionIndex, optionIndex in
+                answerQuestion(questionIndex: questionIndex, optionIndex: optionIndex)
+            },
+            onSubmit: { submitQuestionAnswers() },
             onGoToTerminal: { focusTerminal() }
         )
     }
@@ -460,6 +477,14 @@ struct ChatView: View {
 
     private func denyPermission() {
         sessionMonitor.denyPermission(sessionId: sessionId, reason: nil)
+    }
+
+    private func answerQuestion(questionIndex: Int, optionIndex: Int) {
+        sessionMonitor.answerQuestion(sessionId: sessionId, questionIndex: questionIndex, optionIndex: optionIndex)
+    }
+
+    private func submitQuestionAnswers() {
+        sessionMonitor.submitQuestionAnswers(sessionId: sessionId)
     }
 
     private func sendMessage() {
@@ -1051,49 +1076,62 @@ struct InterruptedMessageView: View {
 /// Bar for interactive tools like AskUserQuestion that need terminal input
 struct ChatInteractivePromptBar: View {
     let isInTmux: Bool
+    /// Pending questions to answer inline - empty when the session isn't a
+    /// local tmux session (nowhere to send keystrokes), falling back to the
+    /// Terminal button below.
+    let questions: [QuestionItem]
+    let onSelect: (_ questionIndex: Int, _ optionIndex: Int) -> Void
+    let onSubmit: () -> Void
     let onGoToTerminal: () -> Void
 
     @State private var showContent = false
     @State private var showButton = false
 
     var body: some View {
-        HStack(spacing: 12) {
-            // Tool info - same style as approval bar
-            VStack(alignment: .leading, spacing: 2) {
-                Text(MCPToolFormatter.formatToolName("AskUserQuestion"))
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundColor(TerminalColors.amber)
-                Text("Claude Code needs your input")
-                    .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.5))
-                    .lineLimit(1)
-            }
-            .opacity(showContent ? 1 : 0)
-            .offset(x: showContent ? 0 : -10)
-
-            Spacer()
-
-            // Terminal button on right (similar to Allow button)
-            Button {
-                if isInTmux {
-                    onGoToTerminal()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                // Tool info - same style as approval bar
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(MCPToolFormatter.formatToolName("AskUserQuestion"))
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundColor(TerminalColors.amber)
+                    Text("Claude Code needs your input")
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.5))
+                        .lineLimit(1)
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 11, weight: .medium))
-                    Text("Terminal")
-                        .font(.system(size: 13, weight: .medium))
+                .opacity(showContent ? 1 : 0)
+                .offset(x: showContent ? 0 : -10)
+
+                Spacer()
+
+                // Terminal button on right (similar to Allow button)
+                Button {
+                    if isInTmux {
+                        onGoToTerminal()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 11, weight: .medium))
+                        Text("Terminal")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .foregroundColor(isInTmux ? .black : .white.opacity(0.4))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(isInTmux ? Color.white.opacity(0.95) : Color.white.opacity(0.1))
+                    .clipShape(Capsule())
                 }
-                .foregroundColor(isInTmux ? .black : .white.opacity(0.4))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(isInTmux ? Color.white.opacity(0.95) : Color.white.opacity(0.1))
-                .clipShape(Capsule())
+                .buttonStyle(.plain)
+                .opacity(showButton ? 1 : 0)
+                .scaleEffect(showButton ? 1 : 0.8)
             }
-            .buttonStyle(.plain)
-            .opacity(showButton ? 1 : 0)
-            .scaleEffect(showButton ? 1 : 0.8)
+
+            if !questions.isEmpty {
+                QuestionAnswerPanel(questions: questions, onSelect: onSelect, onSubmit: onSubmit)
+                    .opacity(showContent ? 1 : 0)
+            }
         }
         .frame(minHeight: 44)  // Consistent height with other bars
         .padding(.horizontal, 16)

@@ -51,6 +51,23 @@ struct PermissionContext: Sendable {
 
         return nil
     }
+
+    /// Decode the pending `AskUserQuestion` questions/options straight out of
+    /// the tool's input, before it has run - the shape mirrors
+    /// `AskUserQuestionResult` (parsed post-hoc from the tool's result in
+    /// `ConversationParser.parseAskUserQuestionResult`), just without answers.
+    var pendingQuestions: [QuestionItem]? {
+        guard toolName == "AskUserQuestion",
+              let raw = toolInput?["questions"]?.value as? [[String: Any]] else { return nil }
+        return raw.compactMap { q in
+            guard let question = q["question"] as? String else { return nil }
+            let options = (q["options"] as? [[String: Any]])?.compactMap { opt -> QuestionOption? in
+                guard let label = opt["label"] as? String else { return nil }
+                return QuestionOption(label: label, description: opt["description"] as? String)
+            } ?? []
+            return QuestionItem(question: question, header: q["header"] as? String, options: options)
+        }
+    }
 }
 
 extension PermissionContext: Equatable {

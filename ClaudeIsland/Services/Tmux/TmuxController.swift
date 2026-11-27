@@ -33,6 +33,14 @@ actor TmuxController {
         await ToolApprovalHandler.shared.approveAlways(target: target)
     }
 
+    func selectOption(index: Int, target: TmuxTarget) async -> Bool {
+        await ToolApprovalHandler.shared.selectOption(index: index, target: target)
+    }
+
+    func submitAnswers(target: TmuxTarget) async -> Bool {
+        await ToolApprovalHandler.shared.submitAnswers(target: target)
+    }
+
     func reject(target: TmuxTarget, message: String? = nil) async -> Bool {
         await ToolApprovalHandler.shared.reject(target: target, message: message)
     }

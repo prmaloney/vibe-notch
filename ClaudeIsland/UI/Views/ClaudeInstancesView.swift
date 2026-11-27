@@ -14,8 +14,10 @@ private let navLogger = Logger(subsystem: "com.claudeisland", category: "Instanc
 struct ClaudeInstancesView: View {
     @ObservedObject var sessionMonitor: ClaudeSessionMonitor
     @ObservedObject var viewModel: NotchViewModel
-    /// stableId of the session that most recently finished and played the completion sound, if any.
-    var recentlyFinishedId: String? = nil
+    /// stableIds of sessions that finished and haven't been acknowledged yet (like an unread marker).
+    var recentlyFinishedIds: Set<String> = []
+    /// Called when a row is acknowledged (focused or its chat opened), clearing its unread highlight.
+    var onAcknowledgeFinished: (String) -> Void = { _ in }
 
     /// Keyboard-selected row (stableId). Nil means nothing selected yet.
     @State private var selectedId: String?
@@ -170,14 +172,19 @@ struct ClaudeInstancesView: View {
                         InstanceRow(
                             session: session,
                             isSelected: selectedId == session.stableId,
-                            isRecentlyFinished: recentlyFinishedId == session.stableId,
+                            isRecentlyFinished: recentlyFinishedIds.contains(session.stableId),
                             onFocus: { focusSession(session) },
                             onChat: { openChat(session) },
                             onArchive: { archiveSession(session) },
                             onApprove: { approveSession(session) },
                             onReject: { rejectSession(session) },
+                            onAnswerQuestion: { questionIndex, optionIndex in
+                                answerQuestion(session, questionIndex: questionIndex, optionIndex: optionIndex)
+                            },
+                            onSubmitQuestion: { submitQuestionAnswers(session) },
                             onRename: { newTitle in renameSession(session, newTitle: newTitle) },
-                            onRequestBecomeKey: { viewModel.requestBecomeKey?() }
+                            onRequestBecomeKey: { viewModel.requestBecomeKey?() },
+                            onAcknowledge: { onAcknowledgeFinished(session.stableId) }
                         )
                         .id(session.stableId)
                     }
@@ -277,6 +284,7 @@ struct ClaudeInstancesView: View {
     // MARK: - Actions
 
     private func focusSession(_ session: SessionState) {
+        onAcknowledgeFinished(session.stableId)
         // Close the notch so focus visibly moves to the terminal.
         viewModel.notchClose()
         Task {
@@ -285,6 +293,7 @@ struct ClaudeInstancesView: View {
     }
 
     private func openChat(_ session: SessionState) {
+        onAcknowledgeFinished(session.stableId)
         viewModel.showChat(for: session)
     }
 
@@ -294,6 +303,14 @@ struct ClaudeInstancesView: View {
 
     private func rejectSession(_ session: SessionState) {
         sessionMonitor.denyPermission(sessionId: session.sessionId, reason: nil)
+    }
+
+    private func answerQuestion(_ session: SessionState, questionIndex: Int, optionIndex: Int) {
+        sessionMonitor.answerQuestion(sessionId: session.sessionId, questionIndex: questionIndex, optionIndex: optionIndex)
+    }
+
+    private func submitQuestionAnswers(_ session: SessionState) {
+        sessionMonitor.submitQuestionAnswers(sessionId: session.sessionId)
     }
 
     private func archiveSession(_ session: SessionState) {
@@ -310,15 +327,20 @@ struct ClaudeInstancesView: View {
 struct InstanceRow: View {
     let session: SessionState
     var isSelected: Bool = false
-    /// Whether this is the conversation that most recently finished and played the completion sound.
+    /// Whether this session finished and hasn't been acknowledged yet (unread-style highlight).
     var isRecentlyFinished: Bool = false
     let onFocus: () -> Void
     let onChat: () -> Void
     let onArchive: () -> Void
     let onApprove: () -> Void
     let onReject: () -> Void
+    let onAnswerQuestion: (Int, Int) -> Void
+    let onSubmitQuestion: () -> Void
     let onRename: (String) -> Void
     let onRequestBecomeKey: () -> Void
+    /// Called whenever the row is clicked/selected, to clear `isRecentlyFinished`
+    /// even on interactions (like starting a rename) that don't go through onFocus/onChat.
+    var onAcknowledge: () -> Void = {}
 
     @ObservedObject private var sshHostStore = SSHHostStore.shared
 
@@ -339,15 +361,22 @@ struct InstanceRow: View {
         session.phase.isWaitingForApproval
     }
 
-    /// Whether the pending tool requires interactive input (not just approve/deny)
-    private var isInteractiveTool: Bool {
-        guard let toolName = session.pendingToolName else { return false }
-        return toolName == "AskUserQuestion"
+    /// Whether there's a live, answerable AskUserQuestion - either gated behind
+    /// a real permission request, or (in auto-approval configurations) already
+    /// running and showing its own picker with no permission ever asked.
+    private var isAnsweringQuestion: Bool {
+        session.interactiveQuestionContext != nil
     }
 
     /// Whether the rename button/flow is available - local tmux sessions only,
     /// since there's no SSH send-keys path for remote sessions yet.
     private var canRename: Bool {
+        session.isInTmux && session.host == nil
+    }
+
+    /// Whether in-row question answering can send keystrokes to this session -
+    /// same local-tmux-only restriction as rename.
+    private var canAnswerInline: Bool {
         session.isInTmux && session.host == nil
     }
 
@@ -396,78 +425,94 @@ struct InstanceRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            // State indicator on left
-            stateIndicator
-                .frame(width: 14)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                // State indicator on left
+                stateIndicator
+                    .frame(width: 14)
 
-            // Text content
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    if isRenaming {
-                        TextField("Title", text: $renameText)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white)
-                            .focused($isRenameFieldFocused)
-                            .onSubmit { confirmRename() }
-                    } else {
-                        Text(session.displayTitle)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(.white)
-                            .lineLimit(1)
+                // Text content
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        if isRenaming {
+                            TextField("Title", text: $renameText)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .foregroundColor(.white)
+                                .focused($isRenameFieldFocused)
+                                .onSubmit { confirmRename() }
+                        } else {
+                            Text(session.displayTitle)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                        }
+
+                        // Token usage indicator
+                        if !isRenaming, session.usage.totalTokens > 0 {
+                            Text(session.usage.formattedTotal)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.3))
+                        }
                     }
 
-                    // Token usage indicator
-                    if !isRenaming, session.usage.totalTokens > 0 {
-                        Text(session.usage.formattedTotal)
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.3))
-                    }
-                }
-
-                // Show tool call when waiting for approval, otherwise last activity
-                if isWaitingForApproval, let toolName = session.pendingToolName {
-                    // Show tool name in amber + input on same line
-                    HStack(spacing: 4) {
-                        Text(MCPToolFormatter.formatToolName(toolName))
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundColor(TerminalColors.amber.opacity(0.9))
-                        if isInteractiveTool {
+                    // Show tool call when waiting for approval or answering a
+                    // question, otherwise last activity
+                    if isAnsweringQuestion, let toolName = session.interactiveQuestionContext?.toolName {
+                        HStack(spacing: 4) {
+                            Text(MCPToolFormatter.formatToolName(toolName))
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundColor(TerminalColors.amber.opacity(0.9))
                             Text("Needs your input")
                                 .font(.system(size: 11))
                                 .foregroundColor(.white.opacity(0.5))
                                 .lineLimit(1)
-                        } else if let input = session.pendingToolInput {
-                            Text(input)
-                                .font(.system(size: 11))
-                                .foregroundColor(.white.opacity(0.5))
-                                .lineLimit(1)
                         }
-                    }
-                } else if let role = session.lastMessageRole {
-                    switch role {
-                    case "tool":
-                        // Tool call - show tool name + input
+                    } else if isWaitingForApproval, let toolName = session.pendingToolName {
+                        // Show tool name in amber + input on same line
                         HStack(spacing: 4) {
-                            if let toolName = session.lastToolName {
-                                Text(MCPToolFormatter.formatToolName(toolName))
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                    .foregroundColor(.white.opacity(0.5))
-                            }
-                            if let input = session.lastMessage {
+                            Text(MCPToolFormatter.formatToolName(toolName))
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundColor(TerminalColors.amber.opacity(0.9))
+                            if let input = session.pendingToolInput {
                                 Text(input)
                                     .font(.system(size: 11))
-                                    .foregroundColor(.white.opacity(0.4))
+                                    .foregroundColor(.white.opacity(0.5))
                                     .lineLimit(1)
                             }
                         }
-                    case "user":
-                        // User message - prefix with "You:"
-                        HStack(spacing: 4) {
-                            Text("You:")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(.white.opacity(0.5))
+                    } else if let role = session.lastMessageRole {
+                        switch role {
+                        case "tool":
+                            // Tool call - show tool name + input
+                            HStack(spacing: 4) {
+                                if let toolName = session.lastToolName {
+                                    Text(MCPToolFormatter.formatToolName(toolName))
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.5))
+                                }
+                                if let input = session.lastMessage {
+                                    Text(input)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.white.opacity(0.4))
+                                        .lineLimit(1)
+                                }
+                            }
+                        case "user":
+                            // User message - prefix with "You:"
+                            HStack(spacing: 4) {
+                                Text("You:")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.5))
+                                if let msg = session.lastMessage {
+                                    Text(msg)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.white.opacity(0.4))
+                                        .lineLimit(1)
+                                }
+                            }
+                        default:
+                            // Assistant message - just show text
                             if let msg = session.lastMessage {
                                 Text(msg)
                                     .font(.system(size: 11))
@@ -475,91 +520,90 @@ struct InstanceRow: View {
                                     .lineLimit(1)
                             }
                         }
-                    default:
-                        // Assistant message - just show text
-                        if let msg = session.lastMessage {
-                            Text(msg)
-                                .font(.system(size: 11))
-                                .foregroundColor(.white.opacity(0.4))
-                                .lineLimit(1)
+                    } else if let lastMsg = session.lastMessage {
+                        Text(lastMsg)
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.4))
+                            .lineLimit(1)
+                    } else {
+                        // Fallback: show phase-based status when no other content
+                        Text(phaseStatusText)
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.4))
+                            .lineLimit(1)
+                    }
+
+                    if !metaBadges.isEmpty {
+                        HStack(spacing: 4) {
+                            ForEach(metaBadges) { badge in
+                                BadgePill(badge: badge)
+                            }
                         }
                     }
-                } else if let lastMsg = session.lastMessage {
-                    Text(lastMsg)
-                        .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.4))
-                        .lineLimit(1)
-                } else {
-                    // Fallback: show phase-based status when no other content
-                    Text(phaseStatusText)
-                        .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.4))
-                        .lineLimit(1)
                 }
 
-                if !metaBadges.isEmpty {
-                    HStack(spacing: 4) {
-                        ForEach(metaBadges) { badge in
-                            BadgePill(badge: badge)
+                Spacer(minLength: 0)
+
+                // Action icons, approval buttons, or rename controls
+                if isRenaming {
+                    RenameControls(
+                        onConfirm: { confirmRename() },
+                        onCancel: { cancelRename() }
+                    )
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                } else if isAnsweringQuestion {
+                    // Interactive tools like AskUserQuestion - show chat + terminal buttons
+                    HStack(spacing: 8) {
+                        IconButton(icon: "bubble.left") {
+                            onChat()
+                        }
+
+                        // Go to Terminal button (only if yabai available)
+                        if isYabaiAvailable {
+                            TerminalButton(
+                                isEnabled: session.isInTmux,
+                                onTap: { onFocus() }
+                            )
                         }
                     }
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                } else if isWaitingForApproval {
+                    InlineApprovalButtons(
+                        onChat: onChat,
+                        onApprove: onApprove,
+                        onReject: onReject
+                    )
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                } else {
+                    HStack(spacing: 8) {
+                        // Chat icon - always show
+                        IconButton(icon: "bubble.left") {
+                            onChat()
+                        }
+
+                        // Focus icon (only for tmux instances with yabai)
+                        if session.isInTmux && isYabaiAvailable {
+                            IconButton(icon: "eye") {
+                                onFocus()
+                            }
+                        }
+
+                        // Archive button - only for idle or completed sessions
+                        if session.phase == .idle || session.phase == .waitingForInput {
+                            IconButton(icon: "archivebox") {
+                                onArchive()
+                            }
+                        }
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
                 }
             }
 
-            Spacer(minLength: 0)
-
-            // Action icons, approval buttons, or rename controls
-            if isRenaming {
-                RenameControls(
-                    onConfirm: { confirmRename() },
-                    onCancel: { cancelRename() }
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            } else if isWaitingForApproval && isInteractiveTool {
-                // Interactive tools like AskUserQuestion - show chat + terminal buttons
-                HStack(spacing: 8) {
-                    IconButton(icon: "bubble.left") {
-                        onChat()
-                    }
-
-                    // Go to Terminal button (only if yabai available)
-                    if isYabaiAvailable {
-                        TerminalButton(
-                            isEnabled: session.isInTmux,
-                            onTap: { onFocus() }
-                        )
-                    }
-                }
-                .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            } else if isWaitingForApproval {
-                InlineApprovalButtons(
-                    onChat: onChat,
-                    onApprove: onApprove,
-                    onReject: onReject
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            } else {
-                HStack(spacing: 8) {
-                    // Chat icon - always show
-                    IconButton(icon: "bubble.left") {
-                        onChat()
-                    }
-
-                    // Focus icon (only for tmux instances with yabai)
-                    if session.isInTmux && isYabaiAvailable {
-                        IconButton(icon: "eye") {
-                            onFocus()
-                        }
-                    }
-
-                    // Archive button - only for idle or completed sessions
-                    if session.phase == .idle || session.phase == .waitingForInput {
-                        IconButton(icon: "archivebox") {
-                            onArchive()
-                        }
-                    }
-                }
-                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            if isAnsweringQuestion, canAnswerInline,
+               let questions = session.pendingQuestions, !questions.isEmpty {
+                QuestionAnswerPanel(questions: questions, onSelect: onAnswerQuestion, onSubmit: onSubmitQuestion)
+                    .padding(.leading, 24)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .padding(.leading, 8)
@@ -568,6 +612,7 @@ struct InstanceRow: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             guard !isRenaming else { return }
+            onAcknowledge()
             // Cancel the pending single-click focus; start renaming instead
             // (chat is still reachable via its own icon button).
             pendingSingleClick?.cancel()
@@ -580,6 +625,7 @@ struct InstanceRow: View {
         }
         .onTapGesture(count: 1) {
             guard !isRenaming else { return }
+            onAcknowledge()
             // Defer focus briefly so a following second click can cancel it.
             let work = DispatchWorkItem {
                 pendingSingleClick = nil
@@ -637,6 +683,16 @@ struct InstanceRow: View {
 
     @ViewBuilder
     private var stateIndicator: some View {
+        if isAnsweringQuestion, session.phase == .processing {
+            // Auto-mode: still technically "processing" per the hook stream,
+            // but really just blocked on a picker only we can see is pending.
+            Text(spinnerSymbols[spinnerPhase % spinnerSymbols.count])
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(TerminalColors.amber)
+                .onReceive(spinnerTimer) { _ in
+                    spinnerPhase = (spinnerPhase + 1) % spinnerSymbols.count
+                }
+        } else {
         switch session.phase {
         case .processing, .compacting:
             Text(spinnerSymbols[spinnerPhase % spinnerSymbols.count])
@@ -667,6 +723,7 @@ struct InstanceRow: View {
             Circle()
                 .fill(Color.white.opacity(0.2))
                 .frame(width: 6, height: 6)
+        }
         }
     }
 

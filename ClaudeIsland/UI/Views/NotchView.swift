@@ -24,6 +24,12 @@ struct NotchView: View {
     @State private var previousWaitingForInputIds: Set<String> = []
     @State private var knownSessionIds: Set<String> = []  // every stableId ever observed, so discovery-seeded sessions aren't mistaken for a fresh completion
     @State private var waitingForInputTimestamps: [String: Date] = [:]  // sessionId -> when it entered waitingForInput
+    /// Sessions that finished (entered waitingForInput) and haven't been
+    /// acknowledged yet - by clicking/focusing the row or opening its chat.
+    /// Unlike `hasWaitingForInput`'s 30-second checkmark window, these persist
+    /// until acknowledged (like an unread marker), independent of opening
+    /// the notch to look at the list.
+    @State private var unacknowledgedFinishedIds: Set<String> = []
     @State private var isVisible: Bool = false
     @State private var isHovering: Bool = false
     @State private var isBouncing: Bool = false
@@ -54,18 +60,6 @@ struct NotchView: View {
             }
             return false
         }
-    }
-
-    /// The session that most recently finished (entered waitingForInput), so the
-    /// expanded instances list can call out the conversation whose completion sound
-    /// just played. Shares the same 30-second window as the closed-notch checkmark.
-    private var mostRecentlyFinishedId: String? {
-        let now = Date()
-        let displayDuration: TimeInterval = 30
-        return waitingForInputTimestamps
-            .filter { now.timeIntervalSince($0.value) < displayDuration }
-            .max(by: { $0.value < $1.value })?
-            .key
     }
 
     // MARK: - Sizing
@@ -392,7 +386,10 @@ struct NotchView: View {
                 ClaudeInstancesView(
                     sessionMonitor: sessionMonitor,
                     viewModel: viewModel,
-                    recentlyFinishedId: mostRecentlyFinishedId
+                    recentlyFinishedIds: unacknowledgedFinishedIds,
+                    onAcknowledgeFinished: { stableId in
+                        unacknowledgedFinishedIds.remove(stableId)
+                    }
                 )
             case .menu:
                 NotchMenuView(viewModel: viewModel)
@@ -409,6 +406,10 @@ struct NotchView: View {
                 // Keyed on sessionId only (not the whole SessionState) so
                 // per-event updates still reuse the view.
                 .id(session.sessionId)
+                // Viewing a conversation acknowledges its finished-highlight,
+                // whether opened via the row's chat button or restored here
+                // (e.g. it finished again while already open).
+                .onAppear { unacknowledgedFinishedIds.remove(session.stableId) }
             }
         }
         .frame(width: notchSize.width - 24) // Fixed width to prevent text reflow
@@ -445,7 +446,11 @@ struct NotchView: View {
         switch newStatus {
         case .opened, .popping:
             isVisible = true
-            // Clear waiting-for-input timestamps only when manually opened (user acknowledged)
+            // Clear the closed-notch checkmark's timestamps once the user has
+            // manually opened the notch and seen it - this only affects the
+            // 30-second checkmark, not the per-row unread highlight in the
+            // expanded list (that persists until each row is individually
+            // acknowledged, see `unacknowledgedFinishedIds`).
             if viewModel.openReason == .click || viewModel.openReason == .hover {
                 waitingForInputTimestamps.removeAll()
             }
@@ -493,12 +498,16 @@ struct NotchView: View {
         for session in waitingForInputSessions where newWaitingIds.contains(session.stableId) {
             waitingForInputTimestamps[session.stableId] = now
         }
+        unacknowledgedFinishedIds.formUnion(newWaitingIds)
 
         // Clean up timestamps for sessions no longer waiting
         let staleIds = Set(waitingForInputTimestamps.keys).subtracting(currentIds)
         for staleId in staleIds {
             waitingForInputTimestamps.removeValue(forKey: staleId)
         }
+        // A session that left waitingForInput (new turn started, archived,
+        // ended) is no longer relevant to show as unread either.
+        unacknowledgedFinishedIds.subtract(staleIds)
 
         // Bounce the notch when a session newly enters waitingForInput state
         if !newWaitingIds.isEmpty {

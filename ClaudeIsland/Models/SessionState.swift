@@ -62,6 +62,14 @@ struct SessionState: Equatable, Identifiable, Sendable {
     /// State for Task tools and their nested subagent tools
     var subagentState: SubagentState
 
+    /// The tool currently reported by a `PreToolUse` hook, independent of any
+    /// permission gate. In auto-approval configurations (`defaultMode: auto`),
+    /// tools like AskUserQuestion never generate a `PermissionRequest` event -
+    /// the CLI just runs them and shows its own interactive picker directly,
+    /// so this is the only signal that one is live. Cleared on
+    /// PostToolUse/PostToolUseFailure/Stop. See `interactiveQuestionContext`.
+    var runningToolContext: PermissionContext? = nil
+
     // MARK: - Conversation Info (from JSONL parsing)
 
     var conversationInfo: ConversationInfo
@@ -135,6 +143,26 @@ struct SessionState: Equatable, Identifiable, Sendable {
             return ctx
         }
         return nil
+    }
+
+    /// Whichever context (a real pending permission, or a tool already
+    /// running unattended in auto mode) represents a live, answerable
+    /// AskUserQuestion. Prefers the permission context when both are present,
+    /// since that's the one holding a hook decision that actually needs
+    /// releasing before the CLI's picker can render.
+    var interactiveQuestionContext: PermissionContext? {
+        if let ctx = activePermission, ctx.toolName == "AskUserQuestion" {
+            return ctx
+        }
+        if let ctx = runningToolContext, ctx.toolName == "AskUserQuestion" {
+            return ctx
+        }
+        return nil
+    }
+
+    /// Pending `AskUserQuestion` questions/options, from whichever context applies
+    var pendingQuestions: [QuestionItem]? {
+        interactiveQuestionContext?.pendingQuestions
     }
 
     // MARK: - UI Convenience Properties

@@ -157,6 +157,61 @@ class ClaudeSessionMonitor: ObservableObject {
         }
     }
 
+    /// Answer one question of a pending `AskUserQuestion` by typing the chosen
+    /// option into the session's tmux pane. If there's a real pending
+    /// permission (non-auto-mode configurations), the first answer also
+    /// releases it - nothing runs, and no picker renders, until then. In
+    /// auto-approval configurations there's no permission to release at all:
+    /// the tool is already running and its picker is already on screen, so
+    /// we just type straight into it.
+    func answerQuestion(sessionId: String, questionIndex: Int, optionIndex: Int) {
+        Task {
+            guard let session = await SessionStore.shared.session(for: sessionId),
+                  session.isInTmux, session.host == nil, let pid = session.pid,
+                  session.interactiveQuestionContext != nil else {
+                return
+            }
+            guard let target = await TmuxController.shared.findTmuxTarget(forClaudePid: pid) else {
+                return
+            }
+
+            if questionIndex == 0 {
+                if let permission = session.activePermission {
+                    HookSocketServer.shared.respondToPermission(
+                        toolUseId: permission.toolUseId,
+                        decision: "allow"
+                    )
+                    await SessionStore.shared.process(
+                        .permissionApproved(sessionId: sessionId, toolUseId: permission.toolUseId)
+                    )
+                    // Give the CLI a moment to actually run the tool and render its picker.
+                    try? await Task.sleep(for: .milliseconds(400))
+                }
+                // Auto-mode: the picker is already showing, nothing to release.
+            } else {
+                // Gap between successive answers so the picker has time to advance.
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+
+            _ = await TmuxController.shared.selectOption(index: optionIndex, target: target)
+        }
+    }
+
+    /// Confirm the "Submit answers" screen that appears once every question
+    /// in an AskUserQuestion has been answered.
+    func submitQuestionAnswers(sessionId: String) {
+        Task {
+            guard let session = await SessionStore.shared.session(for: sessionId),
+                  session.isInTmux, session.host == nil, let pid = session.pid else {
+                return
+            }
+            guard let target = await TmuxController.shared.findTmuxTarget(forClaudePid: pid) else {
+                return
+            }
+            _ = await TmuxController.shared.submitAnswers(target: target)
+        }
+    }
+
     /// Rename a local tmux session by sending Claude Code's own `/rename` slash command.
     func renameSession(sessionId: String, newTitle: String) {
         Task {

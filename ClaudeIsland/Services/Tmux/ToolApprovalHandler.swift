@@ -27,6 +27,23 @@ actor ToolApprovalHandler {
         await sendKeys(to: target, keys: "2", pressEnter: true)
     }
 
+    /// Select an option from an interactive tool's picker (e.g. AskUserQuestion),
+    /// by 0-based index. Sends only the option's 1-based number, no Enter -
+    /// this picker advances to the next question on the digit press alone, so
+    /// a trailing Enter lands on the *next* question's screen and confirms
+    /// whatever's highlighted there by default instead of just moving on.
+    func selectOption(index: Int, target: TmuxTarget) async -> Bool {
+        await sendKeys(to: target, keys: String(index + 1), pressEnter: false)
+    }
+
+    /// Confirm the "Review your answers... Submit answers / Cancel" screen an
+    /// AskUserQuestion picker lands on once every question has been answered.
+    /// This is a plain numbered choice (unlike the per-question tabs above),
+    /// so it does need Enter to confirm.
+    func submitAnswers(target: TmuxTarget) async -> Bool {
+        await sendKeys(to: target, keys: "1", pressEnter: true)
+    }
+
     /// Reject a tool with optional message
     func reject(target: TmuxTarget, message: String? = nil) async -> Bool {
         // First send 'n' + Enter to reject
